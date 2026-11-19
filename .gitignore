@@ -1,0 +1,15 @@
+.DS_Store
+.idea/
+.hvigor/
+.cache/
+oh_modules/
+node_modules/
+build/
+local.properties
+.signing/
+*.p12
+*.jks
+*.p7b
+*.cer
+*.hap
+*.app

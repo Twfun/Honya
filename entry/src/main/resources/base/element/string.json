@@ -1,0 +1,7 @@
+{
+  "string": [
+    { "name": "app_name", "value": "Honya" },
+    { "name": "module_desc", "value": "Honya HarmonyOS manga reader" },
+    { "name": "ability_desc", "value": "Honya reader" }
+  ]
+}

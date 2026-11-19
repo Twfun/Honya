@@ -1,0 +1,10 @@
+{
+  "modelVersion": "5.0.4",
+  "name": "honya",
+  "version": "0.1.0",
+  "description": "Honya, a HarmonyOS manga reader based on Mihon",
+  "main": "",
+  "author": "Honya contributors",
+  "license": "Apache-2.0",
+  "dependencies": {}
+}
