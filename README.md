@@ -2,11 +2,17 @@
 
 Honya 是基于 [Mihon](https://github.com/mihonapp/mihon) 二次开发的鸿蒙原生漫画阅读器，使用 ArkTS 和 ArkUI 实现，适配 HarmonyOS 手机和平板。
 
-## 下载与安装
+## 下载与真机安装
 
 - **系统要求**　HarmonyOS 7.0（API 26）。
-- **模拟器**　从 [GitHub Releases](https://github.com/Twfun/Honya/releases) 下载 `Honya-*-emulator.hap`，拖入 DevEco Studio 的 HarmonyOS 模拟器，或用 `hdc install <文件路径>` 安装。[华为模拟器安装说明](https://developer.huawei.com/consumer/en/doc/harmonyos-guides/ide-emulator-install-upload/)
-- **真机**　在 DevEco Studio 中打开本仓库，使用 HarmonyOS SDK 26.0.0，连接目标设备并配置该设备的调试签名，然后运行 `entry` 模块。[华为调试签名说明](https://developer.huawei.com/consumer/cn/doc/hmscore-guides/harmonyos-config-app-signing-0000001252142197/)
+- **正式版**　应用通过华为审核并上架后，在手机或平板的华为应用市场搜索「Honya」，从应用详情页安装。若项目提供公开测试链接，可用鸿蒙设备的系统浏览器打开链接并按页面提示安装。[华为公开测试安装说明](https://developer.huawei.com/consumer/cn/doc/app/agc-help-publictest-user-test-0000002259136298/)
+- **发布文件**　`.app` 是提交给华为开发者中心的 App Pack。华为对其中的 HAP 重签名后，通过受信任的渠道分发到设备。版本和构建产物见 [GitHub Releases](https://github.com/Twfun/Honya/releases)。[华为签名与分发说明](https://developer.huawei.com/consumer/cn/doc/app/agc-help-releasefaq-0000001110342644/)
+
+### 在自己的真机上调试
+
+1. 用安装了 HarmonyOS SDK 26.0.0 的 DevEco Studio 打开本仓库。
+2. 在手机或平板开启开发者选项和 USB 调试，连接电脑并在设备上确认授权。
+3. 在 DevEco Studio 为该设备配置调试签名，选中设备并运行 `entry` 模块。已有与目标设备匹配的调试 HAP 时，可以用 `hdc install <文件路径>` 安装。[华为调试签名说明](https://developer.huawei.com/consumer/cn/doc/hmscore-guides/harmonyos-config-app-signing-0000001252142197/)
 
 ## 主要功能
 

@@ -2991,7 +2991,7 @@ export struct SettingsPage {
           () => { this.copyAboutInformation(); }, '复制调试信息')
         this.aboutRow('版本更新说明', '查看当前版本功能与兼容特性', () => {
           this.showInfoDialog(
-            `版本更新说明 (${this.aboutVersion || '0.1.0-p1'})`,
+            `版本更新说明 (${this.aboutVersion || '0.1.3'})`,
             '• 支持鸿蒙原生双栏平板布局、15 套主题样式及 AMOLED 纯黑模式\n' +
               '• 支持本地 CBZ、EPUB 漫画与图片文件夹导入阅读\n' +
               '• 支持条漫/单页/双页阅读模式、E-Ink 闪烁抑制与阅读进度记录\n' +
