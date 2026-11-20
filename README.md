@@ -28,6 +28,8 @@ Honya 是基于 [Mihon](https://github.com/mihonapp/mihon) 二次开发的鸿蒙
 2. **添加在线图源**　在「浏览 → 规则仓库 → 添加规则仓库」粘贴 [Honya 图源规则仓库的订阅地址](https://raw.githubusercontent.com/Twfun/mihon-for-harmonyos-extebd/main/index.json)。同步后安装所需图源。[图源规则仓库](https://github.com/Twfun/mihon-for-harmonyos-extebd)
 3. **迁移书架**　在「更多 → 数据与存储 → 还原备份」选取 `.tachibk` 文件，核对预览后还原。
 
+0.1.3 的应用包名为 `com.twfun.honya`。从旧包名迁移时，先在旧版创建 `.tachibk` 备份，安装 Honya 后再还原。
+
 ## 问题反馈
 
 提交问题时请附上 Honya 版本、系统版本、设备型号和复现步骤。[GitHub Issues](https://github.com/Twfun/Honya/issues)

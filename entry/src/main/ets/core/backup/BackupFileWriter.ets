@@ -34,11 +34,11 @@ function pad2(value: number): string {
   return value < 10 ? `0${value}` : `${value}`;
 }
 
-/** `com.mihon.harmony_2026-11-10_08-20.tachibk` (upstream uses its APPLICATION_ID). */
+/** `com.twfun.honya_2026-11-10_08-20.tachibk` (upstream uses its APPLICATION_ID). */
 function defaultFileName(now: Date): string {
   const stamp: string = `${now.getFullYear()}-${pad2(now.getMonth() + 1)}-${pad2(now.getDate())}` +
     `_${pad2(now.getHours())}-${pad2(now.getMinutes())}`;
-  return `com.mihon.harmony_${stamp}.tachibk`;
+  return `com.twfun.honya_${stamp}.tachibk`;
 }
 
 export class BackupFileWriterRuntime {
