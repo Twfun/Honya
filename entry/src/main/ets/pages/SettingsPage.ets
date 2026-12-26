@@ -1,3 +1,4 @@
+import { emitter } from '@kit.BasicServicesKit';
 import { EmptyStateFace } from './components/EmptyStateFace';
 import { SearchKeyboardAvoidance } from './components/SearchKeyboardAvoidance';
 import { showPageAlert, openPageDialog, hasPageDialog, pageSheetOptions, sheetCloseIcon } from './components/PageDialogs';
@@ -10,9 +11,9 @@ import { webview } from '@kit.ArkWeb';
 import deviceInfo from '@ohos.deviceInfo';
 import pasteboard from '@ohos.pasteboard';
 import util from '@ohos.util';
-import { RuleRepositoryView } from './components/RuleRepositoryView';
+import { RULE_REPOSITORY_CHANGED, RuleRepositoryView } from './components/RuleRepositoryView';
 import { ReaderFlashOptions } from './components/ReaderFlashOptions';
-import { sourcePreferences } from '../core/data/SourcePreferences';
+import { MANGADEX_REPORTING_NOTICE, sourcePreferences } from '../core/data/SourcePreferences';
 import { ruleRepositoryRuntime } from '../core/source/RuleRepositoryRuntime';
 import { DEFAULT_USER_AGENT, SOURCE_DOH_PROVIDERS, SourceDohProvider } from '../core/source/rules/LegadoHttp';
 import { mangaUpdatesRuntime } from '../core/tracking/MangaUpdatesRuntime';
@@ -26,27 +27,29 @@ import { LibraryCategory, ReaderModeChoice, readerModeLabel, ReaderSettings, REA
 import { libraryRuntime } from '../core/data/LibraryRuntime';
 import { screenPrivacy, SECURE_SCREEN_LABELS, SecureScreenMode } from '../core/data/ScreenPrivacy';
 import { appLock, APP_LOCK_DELAYS, APP_LOCK_DELAY_LABELS } from '../core/data/AppLock';
-import { APP_DATE_FORMATS, AppAppearanceTheme, AppDatePreferences, AppTimeFormat, appTimeFormatter,
-  DEFAULT_APPEARANCE_THEME, formatAppDate, readAppAppearanceTheme, readAppDatePreferences, readAppTimeFormat,
-  saveAppAppearanceTheme, saveAppDatePreferences, saveAppTimeFormat } from '../core/data/AppearancePreferences';
+import { APP_DATE_FORMATS, AppAppearanceTheme, AppDatePreferences, appTimeFormatter,
+  DEFAULT_APPEARANCE_THEME, DEFAULT_SYSTEM_TIME_DISPLAY, formatAppDate, readAppAppearanceTheme,
+  readAppDatePreferences, saveAppAppearanceTheme, saveAppDatePreferences, SystemTimeDisplay } from '../core/data/AppearancePreferences';
 import {
-  APP_THEME_OPTIONS, AppThemeMode, AppThemeOption, AppThemePreset,
+  APP_THEME_OPTIONS, AppThemeMode, AppThemeOption, AppThemePreset, DEFAULT_LIGHT_MORE_BG,
   TABLET_UI_MODE_LABELS, TABLET_UI_MODE_OPTIONS, TabletUiMode, resolveTabletUi
 } from '../core/data/ThemePalette';
 import { sourceRuntime } from '../core/source/SourceRuntime';
 import { DEFAULT_UPDATE_INTERVAL_MS, MAX_UPDATE_INTERVAL_MS, MIN_UPDATE_INTERVAL_MS, normalizeInterval, scheduleDescription, updateIntervalLabel } from '../core/data/UpdateSchedule';
 import { activeUpdateCheck, runManualUpdateCheck } from '../core/data/ForegroundUpdateCheck';
 import { AutoDownloadScope, LibraryUpdateOutcome, LibraryUpdateProgress, refreshLibraryCovers } from '../core/data/LibraryUpdateRuntime';
-import { createLibraryUpdater, DOWNLOAD_AHEAD_AMOUNTS, ReadDownloadDeletion, updatesPreferences } from '../core/data/UpdatesPreferences';
+import { createLibraryUpdater, DOWNLOAD_AHEAD_AMOUNTS, LIBRARY_UPDATE_DEVICE_OPTIONS, LIBRARY_UPDATE_SKIP_OPTIONS,
+  ReadDownloadDeletion, updatesPreferences } from '../core/data/UpdatesPreferences';
 import { FeatureState, HarmonyFeatureSnapshot } from '../core/platform/HarmonyFeatures';
 import { UnsupportedHarmonyFeatureService } from '../core/platform/UnsupportedHarmonyFeatureService';
 import { BackupCreateOptions, canCreateBackupOptions, DEFAULT_BACKUP_CREATE_OPTIONS } from '../core/backup/BackupCreateRuntime';
 import { backupFileWriterRuntime, BackupExportResult } from '../core/backup/BackupFileWriter';
+import { backupFileReaderRuntime } from '../core/backup/BackupFileReader';
+import { AUTOMATIC_BACKUP_LABELS, getAutomaticBackupLabel, setAutomaticBackupLabel } from '../core/backup/AutomaticBackup';
 import { localComicImportRuntime } from '../core/reader/LocalComicImportRuntime';
 import { imageRuntime } from '../core/reader/ImageRuntime';
 import { downloadRuntime } from '../core/reader/DownloadRuntime';
 import { DEFAULT_DOWNLOAD_NAMING, DownloadNamingOptions } from '../core/reader/DownloadNaming';
-import { clearManwaCookies } from '../core/source/ManwaSourceAdapter';
 
 type ExportStage = 'idle' | 'exporting' | 'done' | 'error';
 
@@ -78,9 +81,9 @@ const SETTINGS_SEARCH_SECTION_ORDER: string[] = ['外观', '书架', '阅读器'
 
 const VERBOSE_LOGGING_SUMMARY = '将书源和图片请求的详细日志打印到系统日志。';
 
-const SENSITIVE_HEADERS_SUMMARY = '在详细日志中隐藏 Authorization 和 Auth 的值。';
+const SENSITIVE_HEADERS_SUMMARY = '隐藏 Authorization 和 Auth 的值，发布构建始终开启。';
 
-const CLEAR_SOURCE_COOKIES_SUMMARY = '清理当前应用内书源请求保存的 Cookie。';
+const CLEAR_SOURCE_COOKIES_SUMMARY = '清理应用内图源 WebView 的 Cookie，包括隐私会话。';
 
 const CLEAR_WEB_DATA_SUMMARY = '清理 WebView 的 Cookie 和站点存储。';
 
@@ -152,7 +155,7 @@ const SETTINGS_SEARCH_ENTRIES: SettingsSearchEntry[] = [
   { title: '调试信息', section: '高级' },
   { title: '管理通知', section: '高级' },
   { title: '重建下载缓存索引', alias: '刷新下载索引', section: '高级', group: '数据' },
-  { title: '清理数据库', alias: '删除非书架作品记录', section: '高级', group: '数据' },
+  { title: '清理数据库', alias: '删除非书架在线作品记录', section: '高级', group: '数据' },
   { title: '清理书源 Cookie', section: '高级', group: '网络', summary: CLEAR_SOURCE_COOKIES_SUMMARY },
   { title: '清理 WebView 站点数据', section: '高级', group: '网络', summary: CLEAR_WEB_DATA_SUMMARY },
   { title: 'DNS over HTTPS (DoH)', section: '高级', group: '网络' },
@@ -204,6 +207,7 @@ export struct SettingsPage {
   onLibraryChanged: () => void = () => {};
   @Prop initialSection: string = '';
   @Prop inMoreSheet: boolean = false;
+  @StorageProp('appThemeError') private themeError: string = '#AD241D';
   @StorageProp('appThemeDark') private themeDark: boolean = false;
   @StorageProp('appBottomInset') private bottomInset: number = 0;
   @StorageProp('appThemeBg') private themeBg: string = '#FFFBFE';
@@ -217,6 +221,7 @@ export struct SettingsPage {
   @StorageProp('appThemeSubtext') private themeSubtext: string = '#49454F';
   @StorageProp('appThemeDivider') private themeDivider: string = '#E6E0E9';
   @StorageProp('appTabletUiMode') @Watch('onTabletUiModeChanged') private appTabletUiMode: string = 'automatic';
+  @StorageProp('windowSizeVp') @Watch('onTabletUiModeChanged') private windowSize: window.SizeInVP = { width: 360, height: 800 };
   private lastSettingsWidth: number = 0;
   private lastSettingsHeight: number = 0;
   @State private compactSectionRows: boolean = false;
@@ -268,9 +273,7 @@ export struct SettingsPage {
   @State private datePreferences: AppDatePreferences = new AppDatePreferences();
   @State private datePreferencesBusy: boolean = true;
   @State private datePreferencesError: string = '';
-  @State private timeFormat: AppTimeFormat = AppTimeFormat.FollowLanguage;
-  @State private timeFormatBusy: boolean = true;
-  @State private timeFormatError: string = '';
+  @StorageProp('systemTimeDisplay') private systemTimeDisplay: SystemTimeDisplay = DEFAULT_SYSTEM_TIME_DISPLAY;
   @State private hideNotificationContent: boolean = false;
   @State private notificationPrivacyBusy: boolean = true;
   @State private notificationPermissionBusy: boolean = true;
@@ -354,7 +357,7 @@ export struct SettingsPage {
   private readonly licenseScroller: Scroller = new Scroller();
   @State private cc0LicenseText: string = '';
   @State private aboutLicenseText: string = '';
-  @State @Watch('onRepositoriesClosed') private repositoriesOpen: boolean = false;
+  @State private repositoriesOpen: boolean = false;
   @State private settings: ReaderSettings = { mode: '单页', rtl: true, autoHideControls: false };
   @State private showReadingMode: boolean = true;
   @State private readingModeBusy: boolean = true;
@@ -387,7 +390,7 @@ export struct SettingsPage {
   @State private libraryUpdateCategoriesDraft: AutoDownloadScope = { skipReadNumbers: false, include: [], exclude: [] };
   @State private libraryUpdateCategoriesOpen: boolean = false;
   @State private libraryDeviceRestrictions: string[] = ['仅在连接 Wi-Fi 时'];
-  @State private librarySmartRestrictions: string[] = ['预测下次更新时间'];
+  @State private librarySmartRestrictions: string[] = [];
   @State private autoUpdateMetadata: boolean = false;
   @State private showUpdatesCountBadge: boolean = false;
   @State private chapterSwipeStartAction: string = '标为已读/未读';
@@ -405,6 +408,8 @@ export struct SettingsPage {
   @State private autoUpdateTrack: boolean = true;
   @State private autoUpdateTrackOnMarkRead: string = '总是更新';
   @State private backupIntervalLabel: string = '关闭';
+  @State private backupScheduleBusy: boolean = false;
+  @State private backupScheduleError: string = '';
   @State private autoClearChapterCache: boolean = false;
   @State private csvExportTitle: boolean = true;
   @State private csvExportAuthor: boolean = true;
@@ -459,7 +464,7 @@ export struct SettingsPage {
   }
 
   private relativeTimestampSummary(): string {
-    return `显示 "今天" 而不是 "${formatAppDate(new Date(), this.datePreferences.format)}"`;
+    return `显示 "今天" 而不是 "${formatAppDate(new Date(), this.datePreferences.format, this.systemTimeDisplay)}"`;
   }
 
   @State private pageTransitions: boolean = true;
@@ -531,7 +536,7 @@ export struct SettingsPage {
         (entry.alias ?? '').toLowerCase().includes(query) ||
         (entry.title === '日期格式' &&
           this.dateFormatOptions()[APP_DATE_FORMATS.indexOf(this.datePreferences.format)].value.toString().toLowerCase().includes(query)) ||
-        (entry.title === '时间格式' && this.timeFormatOptions()[this.timeFormat].value.toString().toLowerCase().includes(query)) ||
+        (entry.title === '时间格式' && this.systemTimeFormatLabel().toLowerCase().includes(query)) ||
         (entry.title === '相对时间戳' && this.relativeTimestampSummary().toLowerCase().includes(query)) ||
         (entry.title === '纵向章节导航' && this.verticalNavigatorSummary().toLowerCase().includes(query)) ||
         (entry.title === '清理图片缓存' && this.cacheSizeLabel().toLowerCase().includes(query)) ||
@@ -607,6 +612,7 @@ export struct SettingsPage {
   private readonly repository: LibraryRepository = libraryRuntime.getRepository();
 
   aboutToAppear(): void {
+    emitter.on<number>(RULE_REPOSITORY_CHANGED, this.onRepositoryChanged);
     this.section = this.initialSection;
     if (!this.section || this.section === '关于') this.loadAbout();
     this.userAgent = sourcePreferences.getDefaultUserAgent();
@@ -633,10 +639,6 @@ export struct SettingsPage {
         this.datePreferences = value;
         this.datePreferencesBusy = false;
       }).catch(() => { this.datePreferencesError = '无法读取日期设置'; });
-      readAppTimeFormat(context).then((format: AppTimeFormat) => {
-        this.timeFormat = format;
-        this.timeFormatBusy = false;
-      }).catch(() => { this.timeFormatError = '无法读取时间格式'; });
       this.loadReaderCrop(false);
       this.loadWebtoonSidePadding();
       readWifiOnlyPreload(context).then((enabled: boolean) => {
@@ -729,12 +731,8 @@ export struct SettingsPage {
     updatesPreferences.getCustomPreference<string>('appLanguage', '跟随系统').then((v) => { this.appLanguage = v; });
     updatesPreferences.getCustomPreference<boolean>('categorizedDisplaySettings', true).then((v) => { this.categorizedDisplaySettings = v; });
     updatesPreferences.getLibraryUpdateCategories().then((scope) => { this.libraryUpdateCategoriesScope = scope; });
-    updatesPreferences.getCustomPreference<string>('libraryDeviceRestrictions', '["仅在连接 Wi-Fi 时"]').then((raw) => {
-      try { this.libraryDeviceRestrictions = JSON.parse(raw) as string[]; } catch (_) {}
-    });
-    updatesPreferences.getCustomPreference<string>('librarySmartRestrictions', '["预测下次更新时间"]').then((raw) => {
-      try { this.librarySmartRestrictions = JSON.parse(raw) as string[]; } catch (_) {}
-    });
+    updatesPreferences.getLibraryDeviceRestrictions().then((selected) => { this.libraryDeviceRestrictions = selected; });
+    updatesPreferences.getLibrarySmartRestrictions().then((selected) => { this.librarySmartRestrictions = selected; });
     updatesPreferences.getCustomPreference<boolean>('autoUpdateMetadata', false).then((v) => { this.autoUpdateMetadata = v; });
     updatesPreferences.getCustomPreference<boolean>('showUpdatesCountBadge', false).then((v) => { this.showUpdatesCountBadge = v; });
     updatesPreferences.getCustomPreference<string>('chapterSwipeStartAction', '标为已读/未读').then((v) => { this.chapterSwipeStartAction = v; });
@@ -751,14 +749,19 @@ export struct SettingsPage {
     updatesPreferences.getCustomPreference<boolean>('splitTallImages', false).then((v) => { this.splitTallImages = v; });
     updatesPreferences.getCustomPreference<boolean>('autoUpdateTrack', true).then((v) => { this.autoUpdateTrack = v; });
     updatesPreferences.getCustomPreference<string>('autoUpdateTrackOnMarkRead', '总是更新').then((v) => { this.autoUpdateTrackOnMarkRead = v; });
-    updatesPreferences.getCustomPreference<string>('backupIntervalLabel', '关闭').then((v) => { this.backupIntervalLabel = v; });
+    const context = this.getUIContext().getHostContext();
+    if (context) {
+      getAutomaticBackupLabel(context).then((label: string) => {
+        if (!this.backupScheduleBusy) this.backupIntervalLabel = label;
+      }).catch(() => {});
+    }
     updatesPreferences.getCustomPreference<boolean>('autoClearChapterCache', false).then((v) => { this.autoClearChapterCache = v; });
     this.refreshNonLibraryCount();
   }
 
   private refreshNonLibraryCount(): void {
-    this.repository.listManga('', undefined, false).then((all) => {
-      this.nonLibraryMangaCount = all.filter((m) => !m.favorite).length;
+    this.repository.countClearableManga().then((count: number) => {
+      this.nonLibraryMangaCount = count;
     }).catch(() => {});
   }
 
@@ -822,6 +825,12 @@ export struct SettingsPage {
     }).then((id: number) => { this.settingOptionsDialogId = id; }).catch(() => {});
   }
 
+  private setMultiSelectOption(option: string, checked: boolean): void {
+    if (checked === this.multiSelectDraft.includes(option)) return;
+    this.multiSelectDraft = checked ? [...this.multiSelectDraft, option] :
+      this.multiSelectDraft.filter((item: string): boolean => item !== option);
+  }
+
   @Builder
   private multiSelectDialog() {
     Column({ space: 8 }) {
@@ -829,14 +838,9 @@ export struct SettingsPage {
       ForEach(this.multiSelectOptions, (opt: string) => {
         Row({ space: 12 }) {
           Checkbox({ name: opt }).select(this.multiSelectDraft.includes(opt))
-            .onChange((checked: boolean) => {
-              if (checked && !this.multiSelectDraft.includes(opt)) {
-                this.multiSelectDraft = [...this.multiSelectDraft, opt];
-              } else if (!checked) {
-                this.multiSelectDraft = this.multiSelectDraft.filter((item: string): boolean => item !== opt);
-              }
-            })
+            .onChange((checked: boolean) => this.setMultiSelectOption(opt, checked))
           Text(opt).fontSize(15).fontColor(this.themeText).layoutWeight(1)
+            .onClick(() => this.setMultiSelectOption(opt, !this.multiSelectDraft.includes(opt)))
         }.width('100%').constraintSize({ minHeight: 44 })
       }, (opt: string): string => opt)
       Row({ space: 8 }) {
@@ -859,7 +863,11 @@ export struct SettingsPage {
       if (this.csvExportTitle) headers.push('title');
       if (this.csvExportAuthor) headers.push('author');
       if (this.csvExportArtist) headers.push('artist');
-      const escapeCsv = (val: string): string => `"${(val || '').replace(/"/g, '""')}"`;
+      const escapeCsv = (value: string): string => {
+        const field = value || '';
+        const text = /^[\s\u0000-\u001f]*[-=+@＝＋－＠\t\r\n]/.test(field) ? `'${field}` : field;
+        return `"${text.replace(/"/g, '""')}"`;
+      };
       const lines: string[] = [headers.join(',')];
       for (const item of mangaList) {
         const cols: string[] = [];
@@ -868,13 +876,16 @@ export struct SettingsPage {
         if (this.csvExportArtist) cols.push(escapeCsv(item.backupDetails?.artist ?? ''));
         lines.push(cols.join(','));
       }
-      const csvText = lines.join('\n');
-      await pasteboard.getSystemPasteboard().setData(pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, csvText));
+      const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, lines.join('\n'));
+      const property = data.getProperty();
+      property.shareOption = pasteboard.ShareOption.LOCALDEVICE;
+      data.setProperty(property);
+      await pasteboard.getSystemPasteboard().setData(data);
       this.getUIContext().getPromptAction().showToast({
-        message: `已导出 ${mangaList.length} 部书架作品 CSV 至剪贴板`
+        message: `已导出 ${mangaList.length} 部书架作品 CSV 至系统剪贴板`
       });
     } catch (_) {
-      this.getUIContext().getPromptAction().showToast({ message: '导出 CSV 失败' });
+      try { this.getUIContext().getPromptAction().showToast({ message: '导出 CSV 失败' }); } catch (_) {}
     }
   }
 
@@ -884,7 +895,7 @@ export struct SettingsPage {
       await pasteboard.getSystemPasteboard().setData(pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, logContent));
       this.getUIContext().getPromptAction().showToast({ message: '已导出崩溃与运行日志到剪贴板' });
     } catch (_) {
-      this.getUIContext().getPromptAction().showToast({ message: '导出日志失败' });
+      try { this.getUIContext().getPromptAction().showToast({ message: '导出日志失败' }); } catch (_) {}
     }
   }
 
@@ -893,27 +904,26 @@ export struct SettingsPage {
       downloadRuntime.refreshNetwork();
       this.getUIContext().getPromptAction().showToast({ message: '已重建下载缓存索引' });
     } catch (_) {
-      this.getUIContext().getPromptAction().showToast({ message: '重建下载缓存索引失败' });
+      try { this.getUIContext().getPromptAction().showToast({ message: '重建下载缓存索引失败' }); } catch (_) {}
     }
   }
 
   private async clearNonLibraryDatabase(): Promise<void> {
     try {
-      const all = await this.repository.listManga('', undefined, false);
-      const nonLibrary = all.filter((m) => !m.favorite);
-      for (const item of nonLibrary) {
-        await this.repository.removeManga(item.id);
-      }
+      const count = await this.repository.clearCachedManga();
       this.nonLibraryMangaCount = 0;
       this.getUIContext().getPromptAction().showToast({
-        message: nonLibrary.length > 0 ? `已从数据库清理 ${nonLibrary.length} 条非书架作品记录` : '数据库中没有需要清理的非书架作品记录'
+        message: count > 0 ? `已清理 ${count} 条在线作品缓存记录` : '数据库中没有需要清理的在线作品缓存'
       });
     } catch (_) {
-      this.getUIContext().getPromptAction().showToast({ message: '清理数据库失败' });
+      try { this.getUIContext().getPromptAction().showToast({ message: '清理数据库失败' }); } catch (_) {}
     }
   }
 
   aboutToDisappear(): void {
+    this.repoCountRequest++;
+    emitter.off<number>(RULE_REPOSITORY_CHANGED, this.onRepositoryChanged);
+    localComicImportRuntime.cancelImages();
     this.searchKeyboard.restore();
     clearTimeout(this.settingHighlightTimer);
     this.stopWorkerObservation();
@@ -1047,9 +1057,10 @@ export struct SettingsPage {
     const signingOut = this.trackerAccount.length > 0;
     try {
       if (signingOut) {
-        await mangaUpdatesRuntime.logout();
+        const revoked = await mangaUpdatesRuntime.logout();
         this.trackerAccount = '';
-        this.getUIContext().getPromptAction().showToast({ message: '已退出登录' });
+        if (revoked) this.getUIContext().getPromptAction().showToast({ message: '已退出登录' });
+        else this.trackerMessage = '已在本机退出登录，服务端会话注销状态待确认';
       } else {
         this.trackerAccount = await mangaUpdatesRuntime.login(this.trackerUser.trim(), this.trackerPassword);
         this.trackerUser = '';
@@ -1062,25 +1073,25 @@ export struct SettingsPage {
     }
   }
 
+  private repoCountRequest: number = 0;
+  private readonly onRepositoryChanged = (): void => { this.loadRepositoryCount().catch(() => {}); };
+
+  private async loadRepositoryCount(): Promise<void> {
+    const request = ++this.repoCountRequest;
+    const repositories = await ruleRepositoryRuntime.listRepositories();
+    if (request === this.repoCountRequest) this.repoCount = repositories.length;
+  }
+
   private async loadHideInLibrary(): Promise<void> {
     this.hideInLibraryBusy = true;
     this.browseSettingsError = '';
     try {
       this.hideInLibrary = await sourcePreferences.hideInLibraryItems();
-      await ruleRepositoryRuntime.waitUntilReady();
-      this.repoCount = (await ruleRepositoryRuntime.listRepositories()).length;
+      await this.loadRepositoryCount();
     } catch (_) {
       this.browseSettingsError = '无法读取浏览设置';
     } finally {
       this.hideInLibraryBusy = false;
-    }
-  }
-
-  private onRepositoriesClosed(): void {
-    if (!this.repositoriesOpen) {
-      ruleRepositoryRuntime.listRepositories()
-        .then((repos) => { this.repoCount = repos.length; })
-        .catch(() => {});
     }
   }
 
@@ -1105,7 +1116,8 @@ export struct SettingsPage {
   private settingsDefaultPane: boolean = false;
 
   private settingsSurface(): string {
-    return this.inMoreSheet && !this.themeDark && this.appearanceTheme.appTheme === 'default' ? '#F2F3F5' : this.themeBg;
+    return this.inMoreSheet && !this.themeDark && this.appearanceTheme.appTheme === 'default' ? DEFAULT_LIGHT_MORE_BG :
+      this.themeBg;
   }
 
   private settingsCardSurface(): string {
@@ -1562,13 +1574,11 @@ export struct SettingsPage {
     this.advancedBusy = true;
     this.advancedNotice = '';
     try {
+      await webview.WebCookieManager.clearAllCookies();
+      webview.WebCookieManager.clearAllCookiesSync(true);
       if (webData) {
-        await webview.WebCookieManager.clearAllCookies();
-        webview.WebCookieManager.clearAllCookiesSync(true);
         webview.WebStorage.deleteAllData(false);
         webview.WebStorage.deleteAllData(true);
-      } else {
-        await clearManwaCookies();
       }
       this.advancedNotice = webData ? 'WebView 站点数据已清理' : '书源 Cookie 已清理';
     } catch (_) {
@@ -1705,14 +1715,14 @@ export struct SettingsPage {
               })
           } else {
             Row() {
-              SymbolGlyph($r('sys.symbol.exclamationmark_circle')).fontSize(20).fontColor(['#B3261E'])
+              SymbolGlyph($r('sys.symbol.exclamationmark_circle')).fontSize(20).fontColor([this.themeError])
                 .accessibilityLevel('no')
             }.width(48).height(48).justifyContent(FlexAlign.Center).accessibilityText('User Agent 不能为空')
           }
         }.width('100%')
-          .border({ width: 1, color: this.userAgentDraft.trim() ? '#79747E' : '#B3261E' })
+          .border({ width: 1, color: this.userAgentDraft.trim() ? '#79747E' : this.themeError })
           .borderRadius(8)
-        if (this.advancedNotice) Text(this.advancedNotice).fontSize(13).fontColor('#B3261E')
+        if (this.advancedNotice) Text(this.advancedNotice).fontSize(13).fontColor(this.themeError)
         Row({ space: 8 }) {
           Button('取消').backgroundColor(Color.Transparent).fontColor(this.themePrimary)
             .enabled(!this.advancedBusy).onClick(() => this.closeSettingOptions())
@@ -1800,7 +1810,11 @@ export struct SettingsPage {
 
   private queuedWorkerText(): string {
     if (!this.scheduleReady) return this.scheduleError || '正在读取更新计划…';
-    return this.schedule.enabled ? scheduleDescription(this.schedule, Date.now()) : '-';
+    return this.schedule.enabled ? this.updateScheduleDescription() : '-';
+  }
+
+  private updateScheduleDescription(): string {
+    return scheduleDescription(this.schedule, Date.now(), appTimeFormatter(this.systemTimeDisplay, true));
   }
 
   private finishedWorkerText(): string {
@@ -1834,7 +1848,7 @@ export struct SettingsPage {
   private workerSection(title: string, value: string) {
     Column() {
       Text(title).fontSize(16).fontWeight(FontWeight.Medium).padding({ top: 8, bottom: 8 })
-      Text(value).fontSize(14).fontFamily('monospace').fontColor('#49454F')
+      Text(value).fontSize(14).fontFamily('monospace').fontColor(this.themeSubtext)
     }.alignItems(HorizontalAlign.Start)
   }
 
@@ -1842,7 +1856,7 @@ export struct SettingsPage {
   private debugInfoRow(label: string, value: string) {
     Column({ space: 4 }) {
       Text(label).fontSize(16)
-      Text(value).fontSize(12).fontColor('#49454F').width('100%')
+      Text(value).fontSize(12).fontColor(this.themeSubtext).width('100%')
         .wordBreak(WordBreak.BREAK_WORD)
     }.width('100%').alignItems(HorizontalAlign.Start)
   }
@@ -1930,7 +1944,9 @@ export struct SettingsPage {
     } finally {
       this.clearingCache = false;
     }
-    this.getUIContext().getPromptAction().showToast({ message: this.cacheNotice });
+    try {
+      this.getUIContext().getPromptAction().showToast({ message: this.cacheNotice });
+    } catch (_) {}
   }
 
   private async saveMarkDuplicatesRead(enabled: boolean): Promise<void> {
@@ -2225,7 +2241,9 @@ export struct SettingsPage {
       await sourceRuntime.waitUntilReady();
       const result = await runManualUpdateCheck(repository, async (): Promise<LibraryUpdateOutcome[]> => (await createLibraryUpdater(repository)).check(), Date.now());
       await this.refreshSchedule();
-      if (!result.completed && result.summary !== this.schedule.lastResult) this.scheduleError = result.summary;
+      if (result.recordError || (!result.completed && result.summary !== this.schedule.lastResult)) {
+        this.scheduleError = result.summary;
+      }
     } catch (error) {
       this.scheduleError = `无法检查更新：${String(error)}`;
     } finally {
@@ -2237,6 +2255,28 @@ export struct SettingsPage {
   private save(partial: ReaderSettings): void {
     this.settings = partial;
     this.repository.saveReaderSettings(partial).catch((error: Error) => console.error(`Settings save failed: ${error.message}`));
+  }
+
+  private async setAutomaticBackupInterval(label: string): Promise<void> {
+    const context = this.getUIContext().getHostContext();
+    if (!context || this.backupScheduleBusy) return;
+    this.backupScheduleBusy = true;
+    this.backupScheduleError = '';
+    try {
+      await setAutomaticBackupLabel(context, label);
+      this.backupIntervalLabel = label;
+    } catch (_) {
+      this.backupScheduleError = '无法保存自动备份计划，请重试';
+    } finally {
+      this.backupScheduleBusy = false;
+    }
+  }
+
+  private async openRestoreBackup(): Promise<void> {
+    const automatic = await backupFileReaderRuntime.hasAutomaticBackup();
+    if (!this.open) return;
+    this.pickBackupOnOpen = !automatic;
+    this.backupOpen = true;
   }
 
   private openCreateBackup(): void {
@@ -2279,7 +2319,8 @@ export struct SettingsPage {
   }
 
   private applySettingsLayout(width: number, height: number): void {
-    const twoPane = resolveTabletUi((this.appTabletUiMode as TabletUiMode) ?? 'automatic', width, height);
+    const viewportHeight = this.inMoreSheet || SearchKeyboardAvoidance.isActive() ? this.windowSize.height : height;
+    const twoPane = resolveTabletUi((this.appTabletUiMode as TabletUiMode) ?? 'automatic', width, viewportHeight);
     if (twoPane && !this.section && !this.searchingSettings) {
       this.settingsDefaultPane = true;
       this.section = '外观';
@@ -2293,7 +2334,7 @@ export struct SettingsPage {
       }
     }
     this.settingsNavigationWidth = twoPane ? Math.min(width / 2, 450) : 0;
-    this.compactSectionRows = twoPane || (height > 0 && height < 500);
+    this.compactSectionRows = twoPane || (viewportHeight > 0 && viewportHeight < 500);
   }
 
   private async selectLocalComicImages(): Promise<void> {
@@ -2321,6 +2362,11 @@ export struct SettingsPage {
     try {
       const result = await (images ? localComicImportRuntime.commitImages() : localComicImportRuntime.importArchive());
       if (!result) return;
+      const imageFailure = images ? result.failures[0] : undefined;
+      if (imageFailure) {
+        this.localImportNotice = `导入失败：${imageFailure.message}`;
+        return;
+      }
       if (images) this.selectedLocalImages = 0;
       this.localImportBatchOpen = true;
       this.localImportedCount += result.imported.length;
@@ -2358,7 +2404,7 @@ export struct SettingsPage {
       this.exportResult = result;
       this.exportStage = 'done';
       this.createBackupOpen = false;
-      this.exportMessage = `已导出 ${result.fileName}（${(result.bytes / 1024).toFixed(1)} KB）。` +
+      this.exportMessage = `已导出 ${result.fileName || '备份'}（${(result.bytes / 1024).toFixed(1)} KB）。` +
         `漫画 ${result.stats.mangaCount}、章节 ${result.stats.chapterCount}、历史 ${result.stats.historyCount}、` +
         `分类 ${result.stats.categoryCount}、来源 ${result.stats.sourceCount}。`;
     }).catch((error: Error) => {
@@ -2419,12 +2465,12 @@ export struct SettingsPage {
         .width('100%').wordBreak(WordBreak.BREAK_WORD)
         .copyOption(this.exportStage === 'error' ? CopyOptions.LocalDevice : CopyOptions.None)
         .fontSize(13)
-        .fontColor(this.exportStage === 'error' ? '#B91C1C' : '#374151')
+        .fontColor(this.exportStage === 'error' ? this.themeError : this.themeText)
       if (this.exportResult) {
         Text(this.exportResult.uri).fontSize(11).fontColor('#9CA3AF').margin({ top: 6 })
         if (this.exportResult.warnings.length > 0) {
           Divider().margin({ top: 8, bottom: 8 })
-          Text('导出说明').fontSize(12).fontColor('#6B7280')
+          Text('导出说明').fontSize(12).fontColor(this.themeSubtext)
           this.exportWarnings(this.exportResult.warnings)
         }
       }
@@ -2439,7 +2485,7 @@ export struct SettingsPage {
       ForEach(warnings, (item: string) => {
         Row() {
           Text('•').fontSize(12).fontColor('#B45309').margin({ right: 8 })
-          Text(item).fontSize(12).fontColor('#6B7280').layoutWeight(1)
+          Text(item).fontSize(12).fontColor(this.themeSubtext).layoutWeight(1)
         }
         .width('100%')
         .padding({ top: 3, bottom: 3 })
@@ -2451,7 +2497,7 @@ export struct SettingsPage {
   private dateFormatOptions(): SelectOption[] {
     const now = new Date();
     return APP_DATE_FORMATS.map((format: string): SelectOption =>
-      ({ value: `${format || '默认'} (${formatAppDate(now, format)})` }));
+      ({ value: `${format || '默认'} (${formatAppDate(now, format, this.systemTimeDisplay)})` }));
   }
 
   private settingOptionsDialogId: number = -1;
@@ -2503,12 +2549,16 @@ export struct SettingsPage {
       builder: () => { this.settingOptionsDialog(title, options, selected, onSelect); },
       onDidDisappear: () => { this.settingOptionsDialogId = -1; }
     }).then((id: number) => { this.settingOptionsDialogId = id; })
-      .catch(() => { this.getUIContext().getPromptAction().showToast({ message: '无法打开' + title }); });
+      .catch(() => {
+        try { this.getUIContext().getPromptAction().showToast({ message: '无法打开' + title }); } catch (_) {}
+      });
   }
 
   private closeSettingOptions(): void {
     if (this.settingOptionsDialogId < 0) return;
-    this.getUIContext().getPromptAction().closeCustomDialog(this.settingOptionsDialogId);
+    try {
+      this.getUIContext().getPromptAction().closeCustomDialog(this.settingOptionsDialogId);
+    } catch (_) {}
     this.settingOptionsDialogId = -1;
   }
 
@@ -2577,12 +2627,12 @@ export struct SettingsPage {
               .enterKeyType(EnterKeyType.Next).enabled(!this.trackerBusy).onChange((value: string) => { this.trackerUser = value; })
               .border({
                 width: this.trackerUserFocused ? 2 : 1,
-                color: this.trackerMessage && !this.trackerBusy ? '#B3261E' : this.trackerUserFocused ? this.themePrimary : '#79747E'
+                color: this.trackerMessage && !this.trackerBusy ? this.themeError : this.trackerUserFocused ? this.themePrimary : '#79747E'
               })
               .onFocus(() => { this.trackerUserFocused = true; })
               .onBlur(() => { this.trackerUserFocused = false; })
             if (this.trackerUserFocused || this.trackerUser.length > 0) {
-              Text('用户名').fontSize(12).fontColor(this.trackerMessage && !this.trackerBusy ? '#B3261E' : this.trackerUserFocused ? this.themePrimary : this.themeSubtext)
+              Text('用户名').fontSize(12).fontColor(this.trackerMessage && !this.trackerBusy ? this.themeError : this.trackerUserFocused ? this.themePrimary : this.themeSubtext)
                 .margin({ left: 12 }).padding({ left: 4, right: 4 }).backgroundColor(this.themeBg)
                 .hitTestBehavior(HitTestMode.None).accessibilityLevel('no')
             }
@@ -2599,18 +2649,18 @@ export struct SettingsPage {
               .onChange((value: string) => { this.trackerPassword = value; })
               .border({
                 width: this.trackerPasswordFocused ? 2 : 1,
-                color: this.trackerMessage && !this.trackerBusy ? '#B3261E' : this.trackerPasswordFocused ? this.themePrimary : '#79747E'
+                color: this.trackerMessage && !this.trackerBusy ? this.themeError : this.trackerPasswordFocused ? this.themePrimary : '#79747E'
               })
               .onFocus(() => { this.trackerPasswordFocused = true; })
               .onBlur(() => { this.trackerPasswordFocused = false; })
             if (this.trackerPasswordFocused || this.trackerPassword.length > 0) {
-              Text('密码').fontSize(12).fontColor(this.trackerMessage && !this.trackerBusy ? '#B3261E' : this.trackerPasswordFocused ? this.themePrimary : this.themeSubtext)
+              Text('密码').fontSize(12).fontColor(this.trackerMessage && !this.trackerBusy ? this.themeError : this.trackerPasswordFocused ? this.themePrimary : this.themeSubtext)
                 .margin({ left: 12 }).padding({ left: 4, right: 4 }).backgroundColor(this.themeBg)
                 .hitTestBehavior(HitTestMode.None).accessibilityLevel('no')
             }
           }.width('100%')
           if (this.trackerMessage && !this.trackerBusy) {
-            Text(this.trackerMessage).fontSize(13).fontColor('#B3261E')
+            Text(this.trackerMessage).fontSize(13).fontColor(this.themeError)
           }
         }
         Row({ space: 4 }) {
@@ -2620,7 +2670,7 @@ export struct SettingsPage {
               .border({ width: 1, color: '#79747E' }).onClick(() => this.closeSettingOptions())
           }
           Button(this.trackerAccount ? '退出登录' : this.trackerBusy ? '正在登录…' : '登录', { type: ButtonType.Capsule })
-            .layoutWeight(1).constraintSize({ minHeight: 48 }).backgroundColor(this.trackerAccount ? '#B3261E' : this.themePrimary).fontColor(Color.White)
+            .layoutWeight(1).constraintSize({ minHeight: 48 }).backgroundColor(this.trackerAccount ? '#B3261E' : this.themePrimary).fontColor(this.trackerAccount ? Color.White : this.themeOnPrimary)
             .enabled(!this.trackerBusy && (this.trackerAccount.length > 0 ||
               (this.trackerUser.trim().length > 0 && this.trackerPassword.trim().length > 0)))
             .onClick(() => {
@@ -2676,7 +2726,7 @@ export struct SettingsPage {
           }, (category: LibraryCategory): string => category.id)
         }
       }.width('100%').constraintSize({ maxHeight: '55%' }).scrollBar(BarState.Auto)
-      if (this.autoDownloadError) Text(this.autoDownloadError).fontSize(13).fontColor('#B91C1C')
+      if (this.autoDownloadError) Text(this.autoDownloadError).fontSize(13).fontColor(this.themeError)
       Row({ space: 8 }) {
         Button('取消', { type: ButtonType.Normal }).enabled(!this.autoDownloadBusy)
           .backgroundColor(Color.Transparent).fontColor(this.themePrimary)
@@ -2707,7 +2757,7 @@ export struct SettingsPage {
           }, (category: LibraryCategory): string => category.id)
         }
       }.width('100%').constraintSize({ maxHeight: '55%' }).scrollBar(BarState.Auto)
-      if (this.readDeletionError) Text(this.readDeletionError).fontSize(13).fontColor('#B91C1C')
+      if (this.readDeletionError) Text(this.readDeletionError).fontSize(13).fontColor(this.themeError)
       Row({ space: 8 }) {
         Button('取消', { type: ButtonType.Normal }).enabled(!this.readDeletionBusy)
           .backgroundColor(Color.Transparent).fontColor(this.themePrimary)
@@ -2748,7 +2798,7 @@ export struct SettingsPage {
         }.width('100%')
       }.width('100%').constraintSize({ maxHeight: '55%' }).scrollBar(BarState.Auto)
       if (this.verticalNavigatorError.length > 0) {
-        Text(this.verticalNavigatorError).fontSize(13).fontColor('#B3261E')
+        Text(this.verticalNavigatorError).fontSize(13).fontColor(this.themeError)
       }
       Row({ space: 8 }) {
         Button('取消', { type: ButtonType.Normal }).enabled(!this.verticalNavigatorBusy).backgroundColor(Color.Transparent).fontColor(this.themePrimary)
@@ -2779,25 +2829,9 @@ export struct SettingsPage {
     }
   }
 
-  private timeFormatOptions(): SelectOption[] {
-    const now = new Date();
-    return ['跟随系统语言', '跟随系统', '24小时', '12小时'].map((label: string, index: number): SelectOption =>
-      ({ value: `${label}（${appTimeFormatter(index as AppTimeFormat).format(now)}）` }));
-  }
-
-  private async setTimeFormat(index: number): Promise<void> {
-    const context = this.getUIContext().getHostContext();
-    if (!context || this.timeFormatBusy || this.timeFormat === index) return;
-    this.timeFormatBusy = true;
-    this.timeFormatError = '';
-    try {
-      await saveAppTimeFormat(context, index as AppTimeFormat);
-      this.timeFormat = index as AppTimeFormat;
-    } catch (_) {
-      this.timeFormatError = '无法保存时间格式';
-    } finally {
-      this.timeFormatBusy = false;
-    }
+  private systemTimeFormatLabel(): string {
+    const hours = this.systemTimeDisplay.use24Hours ? '24小时制' : '12小时制';
+    return `跟随系统 · ${hours}（${appTimeFormatter(this.systemTimeDisplay).format(Date.now())}）`;
   }
 
   private async loadNotificationPrivacy(): Promise<void> {
@@ -2991,9 +3025,9 @@ export struct SettingsPage {
           () => { this.copyAboutInformation(); }, '复制调试信息')
         this.aboutRow('版本更新说明', '查看当前版本功能与兼容特性', () => {
           this.showInfoDialog(
-            `版本更新说明 (${this.aboutVersion || '0.1.3'})`,
+            `版本更新说明 (${this.aboutVersion || '0.1.6'})`,
             '• 支持鸿蒙原生双栏平板布局、15 套主题样式及 AMOLED 纯黑模式\n' +
-              '• 支持本地 CBZ、EPUB 漫画与图片文件夹导入阅读\n' +
+              '• 支持导入 CBZ、单图页 EPUB 漫画及本地图片\n' +
               '• 支持条漫/单页/双页阅读模式、E-Ink 闪烁抑制与阅读进度记录\n' +
               '• 支持 .tachibk 备份创建与恢复、书架 CSV 导出\n' +
               '• 适配规则仓库订阅、本地规则导入及生物识别应用锁与隐私窗口保护'
@@ -3005,15 +3039,22 @@ export struct SettingsPage {
             '隐私政策与声明',
             '本应用高度重视您的个人隐私与数据安全：\n\n' +
               '1. 本地存储优先\n' +
-              '您的书架列表、分类、阅读历史、阅读进度及偏好设置均存储在本地设备沙盒中，开发者不收集、不上传任何个人身份信息或阅读记录，亦未接入第三方统计或广告 SDK。\n\n' +
+              '书架、分类、阅读历史、阅读进度和偏好设置存储在本地设备沙盒中。本应用未接入第三方统计或广告 SDK。若您主动登录并绑定第三方进度记录服务，Honya 会按您的设置将绑定作品的进度发送给该服务。\n\n' +
               '2. 网络与权限使用说明\n' +
-              '• 网络访问（INTERNET / GET_NETWORK_INFO）：仅在您主动同步规则仓库、浏览在线图源、下载章节或使用您自行登录的第三方进度记录服务时发起直连请求，仅在仅 Wi-Fi 策略下检测网络类型。\n' +
+              '• 网络访问（INTERNET / GET_NETWORK_INFO）：用于直连规则仓库、在线图源和您主动使用的第三方进度记录服务；若开启书架自动更新，应用回到前台时会按设定间隔检查图源。下载时会检测网络可用性和 Wi-Fi 策略。\n' +
+              '• MangaDex CDN 加载报告仅在您另行同意后启用。' + MANGADEX_REPORTING_NOTICE + '\n' +
               '• 后台数据传输（KEEP_BACKGROUND_RUNNING）：仅在下载队列执行章节缓存期间维持任务运行。\n' +
               '• 生物识别（ACCESS_BIOMETRIC）：仅在您开启「应用锁」后由系统完成本地身份认证，应用不接触您的生物特征信息。\n' +
-              '• 隐私窗口（PRIVACY_WINDOW）：仅在您开启「隐私界面」后用于保护多任务缩略图与截屏安全。\n\n' +
+              '• 隐私窗口（PRIVACY_WINDOW）：仅在您开启「隐私界面」后用于保护多任务缩略图与截屏安全。\n' +
+              '• 握持手势感知（DETECT_GESTURE）：仅在设备本地响应单手握持方向变化，用于将详情页阅读按钮调整至舒适一侧，不采集或上传传感器原始数据。\n\n' +
               '3. 数据导出与清理\n' +
               '您可随时在「数据与存储」及「高级」设置中导出、备份或彻底清理本地缓存、Cookie、WebView 数据与非书架记录。'
           );
+        })
+        this.aboutRow('撤回 MangaDex CDN 授权', '停止后续在线页图请求和加载报告', () => {
+          sourcePreferences.setMangaDexReporting(false).then(() => {
+            this.aboutNotice = '已撤回 MangaDex CDN 授权';
+          }).catch(() => { this.aboutNotice = '保存撤回状态失败，请重试'; });
         })
       }
       if (this.aboutNotice) {
@@ -3030,7 +3071,7 @@ export struct SettingsPage {
         title: this.selectedLicense,
         subtitle: this.selectedLicense === 'Simple Icons' ? 'CC0 1.0 Universal' : 'Apache License 2.0'
       }
-    }))
+    }, 'licenseDetails', () => { this.licenseDetailOpen = false; }))
   }
 
   @Builder
@@ -3119,7 +3160,7 @@ export struct SettingsPage {
         }
         if (this.inMoreSheet) {
           Button({ type: ButtonType.Circle }) {
-            sheetCloseIcon(this.themeText, this.settingsCardSurface())
+            sheetCloseIcon(() => this.themeText, () => this.settingsCardSurface())
           }.width(44).height(44).padding(0).backgroundColor(Color.Transparent).accessibilityText('关闭设置')
             .enabled(!this.createBackupOpen || this.exportStage !== 'exporting')
             .onClick(() => { this.dismissSettings(); })
@@ -3171,6 +3212,10 @@ export struct SettingsPage {
                   (next: boolean) => { this.backupOptTracking = next; }, true)
                 this.backupOptionRow('历史', this.backupOptHistory, this.exportStage !== 'exporting' && this.backupOptLibrary,
                   (next: boolean) => { this.backupOptHistory = next; }, true)
+                if (this.backupOptLibrary && this.backupOptHistory && !this.backupOptChapters) {
+                  Text('关闭章节时，仍会保存阅读历史对应的章节和页码。')
+                    .fontSize(13).fontColor(this.themeSubtext).width('100%').padding({ left: 28, bottom: 8 })
+                }
                 this.backupOptionRow('分类', this.backupOptCategories, this.exportStage !== 'exporting',
                   (next: boolean) => { this.backupOptCategories = next; })
                 this.backupOptionRow('未加入书架的已读条目', this.backupOptReadEntries,
@@ -3386,7 +3431,7 @@ export struct SettingsPage {
               }.width('100%').padding({ top: 14, bottom: 14 })
                 .backgroundColor(this.highlightedSetting === '纯黑深色模式' ? this.settingHighlightColor : Color.Transparent)
                 .onAreaChange((_: Area, area: Area) => this.scrollToSetting('纯黑深色模式', area))
-              if (this.appearanceThemeError) Text(this.appearanceThemeError).fontSize(13).fontColor('#B3261E')
+              if (this.appearanceThemeError) Text(this.appearanceThemeError).fontSize(13).fontColor(this.themeError)
 
               Divider().color(this.themeDivider)
               Text('显示').fontSize(14).fontColor(this.themePrimary).width('100%').padding({ top: 20, bottom: 4 })
@@ -3449,21 +3494,15 @@ export struct SettingsPage {
               }.width('100%').padding({ top: 14, bottom: 14 })
                 .backgroundColor(this.highlightedSetting === '相对时间戳' ? this.settingHighlightColor : Color.Transparent)
                 .onAreaChange((_: Area, area: Area) => this.scrollToSetting('相对时间戳', area))
-              if (this.datePreferencesError) Text(this.datePreferencesError).fontSize(13).fontColor('#B3261E')
+              if (this.datePreferencesError) Text(this.datePreferencesError).fontSize(13).fontColor(this.themeError)
               Divider().color(this.themeDivider)
-              Button({ type: ButtonType.Normal }) {
-                Column({ space: 4 }) {
-                  Text('时间格式').fontSize(16).fontColor(this.themeText).width('100%')
-                  Text(this.timeFormatOptions()[this.timeFormat].value).fontSize(13).fontColor(this.themeSubtext).width('100%')
-                }.alignItems(HorizontalAlign.Start).width('100%')
-              }.width('100%').constraintSize({ minHeight: 56 }).padding({ top: 14, bottom: 14 })
-                .accessibilityText('时间格式，' + this.timeFormatOptions()[this.timeFormat].value)
+              Column({ space: 4 }) {
+                Text('时间格式').fontSize(16).fontColor(this.themeText).width('100%')
+                Text(this.systemTimeFormatLabel()).fontSize(13).fontColor(this.themeSubtext).width('100%')
+              }.alignItems(HorizontalAlign.Start).width('100%').constraintSize({ minHeight: 56 })
+                .padding({ top: 14, bottom: 14 })
                 .backgroundColor(this.highlightedSetting === '时间格式' ? this.settingHighlightColor : Color.Transparent)
-                .enabled(!this.timeFormatBusy)
-                .onClick(() => this.openSettingOptions('时间格式', this.timeFormatOptions(), this.timeFormat,
-                  (index: number) => { this.setTimeFormat(index); }))
                 .onAreaChange((_: Area, area: Area) => this.scrollToSetting('时间格式', area))
-              if (this.timeFormatError) Text(this.timeFormatError).fontSize(13).fontColor('#B3261E')
               Divider().color(this.themeDivider)
               Row({ space: 16 }) {
                 Column({ space: 4 }) {
@@ -3534,7 +3573,7 @@ export struct SettingsPage {
                     .backgroundColor(this.highlightedSetting === '切后台时锁定' ? this.settingHighlightColor : Color.Transparent)
                     .onAreaChange((_: Area, area: Area) => this.scrollToSetting('切后台时锁定', area))
                   }
-                if (this.appLockSettingError) Text(this.appLockSettingError).fontSize(13).fontColor('#B3261E')
+                if (this.appLockSettingError) Text(this.appLockSettingError).fontSize(13).fontColor(this.themeError)
               }
               Row({ space: 16 }) {
                 Column({ space: 4 }) {
@@ -3556,7 +3595,7 @@ export struct SettingsPage {
                 Button('系统通知设置').fontSize(12).enabled(!this.notificationPermissionBusy)
                   .onClick(() => { this.openSystemNotificationSettings(); })
               }.width('100%').padding({ top: 10, bottom: 10 })
-              if (this.notificationPrivacyMessage) Text(this.notificationPrivacyMessage).fontSize(13).fontColor('#B3261E')
+              if (this.notificationPrivacyMessage) Text(this.notificationPrivacyMessage).fontSize(13).fontColor(this.themeError)
               Column({ space: 4 }) {
                 Text('隐私界面').fontSize(16).fontColor(this.themeText)
                 Text(SECURE_SCREEN_LABELS[this.secureScreenMode]).fontSize(12).fontColor(this.themeSubtext).opacity(0.78)
@@ -3573,7 +3612,7 @@ export struct SettingsPage {
                 Text(SECURE_SCREEN_SUMMARY).fontSize(12).fontColor(this.themeSubtext).opacity(0.78)
               }.alignItems(HorizontalAlign.Start).width('100%').padding({ top: 16, bottom: 16 })
                 .opacity(0.78)
-              if (this.secureScreenError) Text(this.secureScreenError).fontSize(13).fontColor('#B3261E')
+              if (this.secureScreenError) Text(this.secureScreenError).fontSize(13).fontColor(this.themeError)
             }
             .width('100%')
             .padding({ left: 16, right: 16 })
@@ -3597,7 +3636,7 @@ export struct SettingsPage {
               }.width('100%').padding({ top: 16, bottom: 16 })
                 .backgroundColor(this.highlightedSetting === '隐藏已添加到书架的作品' ? this.settingHighlightColor : Color.Transparent)
                 .onAreaChange((_: Area, area: Area) => this.scrollToSetting('隐藏已添加到书架的作品', area))
-              if (this.browseSettingsError) Text(this.browseSettingsError).fontSize(13).fontColor('#B3261E')
+              if (this.browseSettingsError) Text(this.browseSettingsError).fontSize(13).fontColor(this.themeError)
               Button({ type: ButtonType.Normal }) {
                 Column({ space: 4 }) {
                   Text('图源规则仓库').fontSize(16).fontColor(this.themeText).width('100%')
@@ -3689,7 +3728,7 @@ export struct SettingsPage {
                     .catch(() => { this.trackerMessage = '无法打开进度记录设置'; });
                 })
               if (this.trackerMessage && this.settingOptionsDialogId < 0) {
-                Text(this.trackerMessage).fontSize(13).fontColor('#B3261E').padding(16)
+                Text(this.trackerMessage).fontSize(13).fontColor(this.themeError).padding(16)
               }
               Column({ space: 12 }) {
                 Image($r('app.media.settings_info')).width(24).height(24).fillColor(this.themeSubtext)
@@ -3751,7 +3790,7 @@ export struct SettingsPage {
                 .backgroundColor(this.highlightedSetting === '阅读模式提示' ? this.settingHighlightColor : Color.Transparent)
                 .onAreaChange((_: Area, area: Area) => this.scrollToSetting('阅读模式提示', area))
               if (this.readingModeError.length > 0) {
-                Text(this.readingModeError).fontSize(13).fontColor('#B3261E')
+                Text(this.readingModeError).fontSize(13).fontColor(this.themeError)
               }
               Divider().color(this.themeDivider)
               Row({ space: 16 }) {
@@ -3786,7 +3825,7 @@ export struct SettingsPage {
                 .onAreaChange((_: Area, area: Area) => this.scrollToSetting('翻页动画', area))
               if (this.pageTransitionsError) {
                 Row({ space: 12 }) {
-                  Text(this.pageTransitionsError).fontSize(13).fontColor('#B3261E').layoutWeight(1)
+                  Text(this.pageTransitionsError).fontSize(13).fontColor(this.themeError).layoutWeight(1)
                   if (!this.pageTransitionsReady) {
                     Button('重试').onClick(() => { this.loadPageTransitions(); })
                   }
@@ -3825,7 +3864,7 @@ export struct SettingsPage {
               }.width('100%').padding({ top: 14, bottom: 14 })
                 .backgroundColor(this.highlightedSetting === '仅在 Wi-Fi 或有线网络下预加载' ? this.settingHighlightColor : Color.Transparent)
                 .onAreaChange((_: Area, area: Area) => this.scrollToSetting('仅在 Wi-Fi 或有线网络下预加载', area))
-              if (this.wifiOnlyPreloadError) Text(this.wifiOnlyPreloadError).fontSize(13).fontColor('#B3261E')
+              if (this.wifiOnlyPreloadError) Text(this.wifiOnlyPreloadError).fontSize(13).fontColor(this.themeError)
               Text('显示')
                 .fontSize(14)
                 .fontColor(this.themePrimary)
@@ -3869,7 +3908,7 @@ export struct SettingsPage {
               .backgroundColor(this.highlightedSetting === '背景颜色' ? this.settingHighlightColor : Color.Transparent)
               .onAreaChange((_: Area, area: Area) => this.scrollToSetting('背景颜色', area))
               if (this.readerThemeError.length > 0) {
-                Text(this.readerThemeError).fontSize(13).fontColor('#B3261E')
+                Text(this.readerThemeError).fontSize(13).fontColor(this.themeError)
               }
               Divider().color(this.themeDivider)
               Row() {
@@ -3884,7 +3923,7 @@ export struct SettingsPage {
                 .backgroundColor(this.highlightedSetting === '全屏' ? this.settingHighlightColor : Color.Transparent)
                 .onAreaChange((_: Area, area: Area) => this.scrollToSetting('全屏', area))
               if (this.fullscreenError.length > 0) {
-                Text(this.fullscreenError).fontSize(13).fontColor('#B3261E')
+                Text(this.fullscreenError).fontSize(13).fontColor(this.themeError)
               }
               Divider().color(this.themeDivider)
               if (this.hasCutout && this.readerFullscreen) {
@@ -3900,7 +3939,7 @@ export struct SettingsPage {
                   .backgroundColor(this.highlightedSetting === '使用刘海区域' ? this.settingHighlightColor : Color.Transparent)
                   .onAreaChange((_: Area, area: Area) => this.scrollToSetting('使用刘海区域', area))
                 if (this.cutoutError.length > 0) {
-                  Text(this.cutoutError).fontSize(13).fontColor('#B3261E')
+                  Text(this.cutoutError).fontSize(13).fontColor(this.themeError)
                 }
                 Divider().color(this.themeDivider)
               }
@@ -3918,7 +3957,7 @@ export struct SettingsPage {
                 .backgroundColor(this.highlightedSetting === '保持屏幕常亮' ? this.settingHighlightColor : Color.Transparent)
                 .onAreaChange((_: Area, area: Area) => this.scrollToSetting('保持屏幕常亮', area))
               if (this.keepScreenError.length > 0) {
-                Text(this.keepScreenError).fontSize(13).fontColor('#B3261E')
+                Text(this.keepScreenError).fontSize(13).fontColor(this.themeError)
               }
               Divider().color(this.themeDivider)
               Row() {
@@ -3935,7 +3974,7 @@ export struct SettingsPage {
                 .backgroundColor(this.highlightedSetting === '显示页码' ? this.settingHighlightColor : Color.Transparent)
                 .onAreaChange((_: Area, area: Area) => this.scrollToSetting('显示页码', area))
               if (this.pageNumberError.length > 0) {
-                Text(this.pageNumberError).fontSize(13).fontColor('#B3261E')
+                Text(this.pageNumberError).fontSize(13).fontColor(this.themeError)
               }
               ReaderFlashOptions({ inSettings: true, highlightedSetting: this.highlightedSetting,
                 highlightColor: this.settingHighlightColor,
@@ -3977,7 +4016,7 @@ export struct SettingsPage {
               }.width('100%').padding({ top: 16, bottom: 16 })
                 .backgroundColor(this.highlightedSetting === '跳过重复章节' ? this.settingHighlightColor : Color.Transparent)
                 .onAreaChange((_: Area, area: Area) => this.scrollToSetting('跳过重复章节', area))
-              if (this.readerChapterSkipError) Text(this.readerChapterSkipError).fontSize(13).fontColor('#B3261E')
+              if (this.readerChapterSkipError) Text(this.readerChapterSkipError).fontSize(13).fontColor(this.themeError)
               Row({ space: 16 }) {
                 Text('始终显示章节过渡').fontSize(16).fontColor(this.themeText).layoutWeight(1).maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
                   .enabled(!this.chapterTransitionBusy)
@@ -3988,7 +4027,7 @@ export struct SettingsPage {
               }.width('100%').padding({ top: 16, bottom: 16 })
                 .backgroundColor(this.highlightedSetting === '始终显示章节过渡' ? this.settingHighlightColor : Color.Transparent)
                 .onAreaChange((_: Area, area: Area) => this.scrollToSetting('始终显示章节过渡', area))
-              if (this.chapterTransitionError) Text(this.chapterTransitionError).fontSize(13).fontColor('#B3261E')
+              if (this.chapterTransitionError) Text(this.chapterTransitionError).fontSize(13).fontColor(this.themeError)
               Text('单页式').fontSize(14).fontColor(this.themePrimary)
                 .width('100%').padding({ top: 20, bottom: 4 })
                 .backgroundColor(this.highlightedSetting === '阅读器单页式分组' ? this.settingHighlightColor : Color.Transparent)
@@ -4033,7 +4072,7 @@ export struct SettingsPage {
                 .onAreaChange((_: Area, area: Area) => this.scrollToSetting('分页阅读裁剪边缘', area))
               if (this.pagedCropError) {
                 Row({ space: 12 }) {
-                  Text(this.pagedCropError).fontSize(13).fontColor('#B3261E').layoutWeight(1)
+                  Text(this.pagedCropError).fontSize(13).fontColor(this.themeError).layoutWeight(1)
                   if (!this.pagedCropLoaded) {
                     Button('重试').onClick(() => { this.loadReaderCrop(false); })
                   }
@@ -4103,7 +4142,7 @@ export struct SettingsPage {
                 .onAreaChange((_: Area, area: Area) => this.scrollToSetting('侧边留白', area))
               if (this.webtoonPaddingError) {
                 Row({ space: 12 }) {
-                  Text(this.webtoonPaddingError).fontSize(13).fontColor('#B3261E').layoutWeight(1)
+                  Text(this.webtoonPaddingError).fontSize(13).fontColor(this.themeError).layoutWeight(1)
                   if (!this.webtoonPaddingLoaded) {
                     Button('重试').onClick(() => { this.loadWebtoonSidePadding(); })
                   }
@@ -4121,7 +4160,7 @@ export struct SettingsPage {
                 .onAreaChange((_: Area, area: Area) => this.scrollToSetting('连续阅读裁剪边缘', area))
               if (this.continuousCropError) {
                 Row({ space: 12 }) {
-                  Text(this.continuousCropError).fontSize(13).fontColor('#B3261E').layoutWeight(1)
+                  Text(this.continuousCropError).fontSize(13).fontColor(this.themeError).layoutWeight(1)
                   if (!this.continuousCropLoaded) {
                     Button('重试').onClick(() => { this.loadReaderCrop(true); })
                   }
@@ -4246,7 +4285,7 @@ export struct SettingsPage {
               }
               if (this.verticalNavigatorError.length > 0) {
                 Row({ space: 12 }) {
-                  Text(this.verticalNavigatorError).fontSize(13).fontColor('#B3261E').layoutWeight(1)
+                  Text(this.verticalNavigatorError).fontSize(13).fontColor(this.themeError).layoutWeight(1)
                   if (!this.verticalNavigatorLoaded) {
                     Button('重试').onClick(() => { this.loadVerticalNavigator(); })
                   }
@@ -4296,7 +4335,7 @@ export struct SettingsPage {
               .width('100%')
               .padding(16)
               .onAreaChange((_: Area, area: Area) => this.scrollToSetting('仅连接 Wi-Fi 时', area))
-              if (this.wifiOnlyError) Text(this.wifiOnlyError).fontSize(13).fontColor('#B91C1C').padding(16)
+              if (this.wifiOnlyError) Text(this.wifiOnlyError).fontSize(13).fontColor(this.themeError).padding(16)
               Divider().color(this.themeDivider)
               Row() {
                 Text('保存为 CBZ 压缩包').fontSize(16).fontColor(this.themeText).layoutWeight(1)
@@ -4310,7 +4349,7 @@ export struct SettingsPage {
                 .onAreaChange((_: Area, area: Area) => this.scrollToSetting('保存为 CBZ 压缩包', area))
               if (this.saveAsCbzError) {
                 Row({ space: 12 }) {
-                  Text(this.saveAsCbzError).fontSize(13).fontColor('#B91C1C').layoutWeight(1)
+                  Text(this.saveAsCbzError).fontSize(13).fontColor(this.themeError).layoutWeight(1)
                   if (!this.saveAsCbzLoaded) {
                     Button('重试').fontSize(13).onClick(() => { this.loadSaveAsCbz(); })
                   }
@@ -4388,7 +4427,7 @@ export struct SettingsPage {
                 .backgroundColor(this.highlightedSetting === '同时下载的页数' ? this.settingHighlightColor : Color.Transparent)
                 .onAreaChange((_: Area, area: Area) => this.scrollToSetting('同时下载的页数', area))
               if (this.downloadParallelError) {
-                Text(this.downloadParallelError).fontSize(13).fontColor('#B91C1C').padding(16)
+                Text(this.downloadParallelError).fontSize(13).fontColor(this.themeError).padding(16)
               }
               Divider().color(this.themeDivider)
               Column() {
@@ -4444,7 +4483,7 @@ export struct SettingsPage {
                   .backgroundColor(this.highlightedSetting === '排除的分类' ? this.settingHighlightColor : Color.Transparent)
                   .onAreaChange((_: Area, area: Area) => this.scrollToSetting('排除的分类', area))
                 if (this.readDeletionError) {
-                  Text(this.readDeletionError).fontSize(13).fontColor('#B91C1C')
+                  Text(this.readDeletionError).fontSize(13).fontColor(this.themeError)
                 }
               }.width('100%').padding(16).alignItems(HorizontalAlign.Start)
               Divider().color(this.themeDivider)
@@ -4495,7 +4534,7 @@ export struct SettingsPage {
                   .onAreaChange((_: Area, area: Area) => this.scrollToSetting('自动下载分类', area))
               }
               if (this.autoDownloadError) {
-                Text(this.autoDownloadError).fontSize(13).fontColor('#B91C1C').padding({ left: 16, right: 16, bottom: 8 })
+                Text(this.autoDownloadError).fontSize(13).fontColor(this.themeError).padding({ left: 16, right: 16, bottom: 8 })
               }
               Divider().color(this.themeDivider)
               Column({ space: 8 }) {
@@ -4526,7 +4565,7 @@ export struct SettingsPage {
                   .opacity(0.78)
                 if (this.downloadAheadError) {
                   Row({ space: 12 }) {
-                    Text(this.downloadAheadError).fontSize(13).fontColor('#B91C1C').layoutWeight(1)
+                    Text(this.downloadAheadError).fontSize(13).fontColor(this.themeError).layoutWeight(1)
                     if (!this.downloadAheadLoaded) {
                       Button('重试').fontSize(13).onClick(() => { this.loadDownloadAheadAmount(); })
                     }
@@ -4571,7 +4610,7 @@ export struct SettingsPage {
               .onAreaChange((_: Area, area: Area) => this.scrollToSetting('默认归入分类', area))
               if (this.defaultCategoryError) {
                 Row({ space: 12 }) {
-                  Text(this.defaultCategoryError).fontSize(13).fontColor('#B91C1C').layoutWeight(1)
+                  Text(this.defaultCategoryError).fontSize(13).fontColor(this.themeError).layoutWeight(1)
                   if (this.defaultCategoryReadFailed) {
                     Button('重试').fontSize(13).onClick(() => { this.loadDefaultCategory(); })
                   }
@@ -4642,7 +4681,7 @@ export struct SettingsPage {
                 .backgroundColor(this.highlightedSetting === '自动更新设备条件' ? this.settingHighlightColor : Color.Transparent)
                 .onAreaChange((_: Area, area: Area) => this.scrollToSetting('自动更新设备条件', area))
                 .onClick(() => {
-                  this.showMultiSelectDialog('自动更新设备条件', ['仅在连接 Wi-Fi 时', '充电时'], this.libraryDeviceRestrictions, (next: string[]) => {
+                  this.showMultiSelectDialog('自动更新设备条件', LIBRARY_UPDATE_DEVICE_OPTIONS, this.libraryDeviceRestrictions, (next: string[]) => {
                     this.libraryDeviceRestrictions = next;
                     updatesPreferences.setCustomPreference('libraryDeviceRestrictions', JSON.stringify(next));
                   });
@@ -4657,13 +4696,9 @@ export struct SettingsPage {
                 .backgroundColor(this.highlightedSetting === '智能跳过更新' ? this.settingHighlightColor : Color.Transparent)
                 .onAreaChange((_: Area, area: Area) => this.scrollToSetting('智能跳过更新', area))
                 .onClick(() => {
-                  this.showMultiSelectDialog('智能跳过更新', ['跳过有未读章节的作品', '跳过未开始阅读的作品', '跳过已完结作品', '预测下次更新时间'], this.librarySmartRestrictions, (next: string[]) => {
+                  this.showMultiSelectDialog('智能跳过更新', LIBRARY_UPDATE_SKIP_OPTIONS, this.librarySmartRestrictions, (next: string[]) => {
                     this.librarySmartRestrictions = next;
                     updatesPreferences.setCustomPreference('librarySmartRestrictions', JSON.stringify(next));
-                    const predict = next.includes('预测下次更新时间');
-                    if (predict !== (this.schedule.skipOutsideReleasePeriod !== false)) {
-                      this.saveReleaseRestriction(predict);
-                    }
                   });
                 })
               Row() {
@@ -4721,7 +4756,7 @@ export struct SettingsPage {
                 .backgroundColor(this.highlightedSetting === '显示更新数量角标' ? this.settingHighlightColor : Color.Transparent)
                 .onAreaChange((_: Area, area: Area) => this.scrollToSetting('显示更新数量角标', area))
               if (this.scheduleReady) {
-                Text(scheduleDescription(this.schedule, Date.now())).fontSize(13).fontColor(this.themeSubtext).padding({ left: 16, right: 16, top: 12, bottom: 4 })
+                Text(this.updateScheduleDescription()).fontSize(13).fontColor(this.themeSubtext).padding({ left: 16, right: 16, top: 12, bottom: 4 })
               }
               if (this.schedule.lastResult) {
                 Text(`上次结果：${this.schedule.lastResult}`).fontSize(13).fontColor(this.themeSubtext).padding({ left: 16, right: 16, bottom: 8 })
@@ -4734,7 +4769,7 @@ export struct SettingsPage {
               .width('100%')
               .padding(16)
               if (this.scheduleError.length > 0) {
-                Text(this.scheduleError).fontSize(13).fontColor('#B91C1C').padding({ left: 16, right: 16, bottom: 8 })
+                Text(this.scheduleError).fontSize(13).fontColor(this.themeError).padding({ left: 16, right: 16, bottom: 8 })
               }
               Divider().color(this.themeDivider)
               Text('章节滑动').fontSize(14).fontColor(this.themePrimary).width('100%')
@@ -4789,7 +4824,7 @@ export struct SettingsPage {
               .backgroundColor(this.highlightedSetting === '将重复的已读章节都标记为已读' ? this.settingHighlightColor : Color.Transparent)
               .onAreaChange((_: Area, area: Area) => this.scrollToSetting('将重复的已读章节都标记为已读', area))
               if (this.markDuplicatesError) {
-                Text(this.markDuplicatesError).fontSize(13).fontColor('#B91C1C')
+                Text(this.markDuplicatesError).fontSize(13).fontColor(this.themeError)
               }
               Row({ space: 16 }) {
                 Column({ space: 4 }) {
@@ -4844,10 +4879,11 @@ export struct SettingsPage {
                   Text('隐藏敏感请求头').fontSize(16).fontColor(this.themeText)
                   Text(SENSITIVE_HEADERS_SUMMARY).fontSize(13).fontColor(this.themeSubtext)
                 }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-                  .enabled(!this.advancedBusy)
+                  .enabled(!this.advancedBusy && sourcePreferences.canShowSensitiveHeaders())
                   .onClick(() => { this.saveNetworkLogging(false, !this.redactSensitiveHeaders); })
                 Toggle({ type: ToggleType.Switch, isOn: this.redactSensitiveHeaders })
-                  .enabled(!this.advancedBusy).accessibilityText('隐藏敏感请求头')
+                  .enabled(!this.advancedBusy && sourcePreferences.canShowSensitiveHeaders())
+                  .accessibilityText('隐藏敏感请求头')
                   .onChange((enabled: boolean) => { this.saveNetworkLogging(false, enabled); })
               }.width('100%').padding(16)
                 .backgroundColor(this.highlightedSetting === '隐藏敏感请求头' ? this.settingHighlightColor : Color.Transparent)
@@ -4877,7 +4913,7 @@ export struct SettingsPage {
                 .onAreaChange((_: Area, area: Area) => this.scrollToSetting('管理通知', area))
                 .onClick(() => { this.openSystemNotificationSettings(); })
               if (this.notificationPrivacyMessage) {
-                Text(this.notificationPrivacyMessage).fontSize(13).fontColor('#B3261E').width('100%')
+                Text(this.notificationPrivacyMessage).fontSize(13).fontColor(this.themeError).width('100%')
                   .padding({ left: 16, right: 16, bottom: 10 })
               }
               Divider().color(this.themeDivider)
@@ -4894,7 +4930,7 @@ export struct SettingsPage {
               Button({ type: ButtonType.Normal }) {
                 Column({ space: 4 }) {
                   Text('清理数据库').fontSize(16).fontColor(this.themeText).width('100%')
-                  Text(`删除未加入书架的作品与章节缓存记录（当前 ${this.nonLibraryMangaCount} 条）`).fontSize(12).fontColor(this.themeSubtext).width('100%')
+                  Text(`清理未加入书架的在线作品缓存，保留阅读记录、个人设置和离线内容（当前 ${this.nonLibraryMangaCount} 条）`).fontSize(12).fontColor(this.themeSubtext).width('100%')
                 }.width('100%').alignItems(HorizontalAlign.Start)
               }.width('100%').constraintSize({ minHeight: 56 }).padding(16)
                 .backgroundColor(this.highlightedSetting === '清理数据库' ? this.settingHighlightColor : Color.Transparent)
@@ -5040,7 +5076,7 @@ export struct SettingsPage {
                   .onClick(() => {
                     if (this.highlightedSetting === '备份') this.highlightedSetting = '';
                     if (this.pendingSettingScroll === '备份') this.pendingSettingScroll = '';
-                    this.pickBackupOnOpen = true; this.backupOpen = true;
+                    this.openRestoreBackup();
                   })
               }.width('100%').padding(16)
                 .backgroundColor(this.highlightedSetting === '备份' ? this.settingHighlightColor : Color.Transparent)
@@ -5050,15 +5086,20 @@ export struct SettingsPage {
                 Column({ space: 4 }) {
                   Text('自动备份频率').fontSize(16).fontColor(this.themeText).width('100%')
                   Text(this.backupIntervalLabel).fontSize(12).fontColor(this.themeSubtext).width('100%')
+                  if (this.backupIntervalLabel !== '关闭') {
+                    Text('系统调度，逾期会在返回应用时补做').fontSize(12).fontColor(this.themeSubtext).width('100%')
+                  }
+                  if (this.backupScheduleError) {
+                    Text(this.backupScheduleError).fontSize(12).fontColor(this.themeSubtext).width('100%')
+                  }
                 }.alignItems(HorizontalAlign.Start).width('100%')
               }.width('100%').constraintSize({ minHeight: 56 }).padding(16)
                 .backgroundColor(this.highlightedSetting === '自动备份频率' ? this.settingHighlightColor : Color.Transparent)
                 .onAreaChange((_: Area, area: Area) => this.scrollToSetting('自动备份频率', area))
+                .enabled(!this.backupScheduleBusy)
                 .onClick(() => {
-                  this.showSimpleChoiceDialog('自动备份频率', ['关闭', '每 6 小时', '每 12 小时', '每天', '每 2 天', '每周'], this.backupIntervalLabel, (chosen: string) => {
-                    this.backupIntervalLabel = chosen;
-                    updatesPreferences.setCustomPreference('backupIntervalLabel', chosen);
-                  });
+                  this.showSimpleChoiceDialog('自动备份频率', AUTOMATIC_BACKUP_LABELS, this.backupIntervalLabel,
+                    (chosen: string) => { this.setAutomaticBackupInterval(chosen); });
                 })
               Divider().color(this.themeDivider)
               Text('存储占用').fontSize(14).fontColor(this.themePrimary).width('100%')
@@ -5136,7 +5177,7 @@ export struct SettingsPage {
               Button({ type: ButtonType.Normal }) {
                 Column({ space: 4 }) {
                   Text('导出书架列表 (CSV)').fontSize(16).fontColor(this.themeText).width('100%')
-                  Text('将书架中的漫画标题、作者与画师导出为 CSV 表格').fontSize(12).fontColor(this.themeSubtext).width('100%')
+                  Text('将书架作品的标题、作者与画师以 CSV 格式复制到系统剪贴板').fontSize(12).fontColor(this.themeSubtext).width('100%')
                 }.alignItems(HorizontalAlign.Start).width('100%')
               }.width('100%').constraintSize({ minHeight: 56 }).padding(16)
                 .backgroundColor(this.highlightedSetting === '导出书架列表 (CSV)' ? this.settingHighlightColor : Color.Transparent)
@@ -5146,7 +5187,7 @@ export struct SettingsPage {
               Text('本地漫画').fontSize(14).fontColor(this.themePrimary).width('100%')
                 .padding({ left: 16, right: 16, top: 16, bottom: 6 })
               Column({ space: 10 }) {
-                Text('导入 CBZ / EPUB 归档或本地图片文件夹作为本地作品阅读')
+                Text('导入 CBZ / 单图页 EPUB，或选取本地图片组成一部漫画')
                   .fontSize(12).fontColor(this.themeSubtext).width('100%')
                 Row({ space: 8 }) {
                   Button('导入本地漫画归档', { type: ButtonType.Capsule })
@@ -5268,9 +5309,8 @@ export struct SettingsPage {
         const width = Number(area.width);
         const height = Number(area.height);
         this.lastSettingsWidth = width;
-        this.lastSettingsHeight = this.inMoreSheet || SearchKeyboardAvoidance.isActive()
-          ? (AppStorage.get<number>('windowHeightVp') ?? height) : height;
-        this.applySettingsLayout(width, this.lastSettingsHeight);
+        this.lastSettingsHeight = height;
+        this.applySettingsLayout(width, height);
       })
   }
 }

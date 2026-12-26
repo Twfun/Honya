@@ -1,4 +1,73 @@
-import { DownloadTask, PageDescriptor } from '../domain/Models';
+import { ChapterSummary, DownloadTask, PageDescriptor } from '../domain/Models';
+
+export const WAITING_FOR_DOWNLOAD_NETWORK: string = '等待网络连接';
+
+export interface DownloadBatchProgress {
+  readonly percent: number;
+  readonly completed: number;
+  readonly total: number;
+}
+
+function chapterDownloadFraction(task: DownloadTask): number {
+  if (task.state === 'completed') return 1;
+  return task.totalPages > 0 && Number.isFinite(task.completedPages) ?
+    Math.max(0, Math.min(1, task.completedPages / task.totalPages)) : 0;
+}
+
+export function chapterDownloadPercent(task: DownloadTask): number {
+  return task.state === 'completed' ? 100 : Math.min(99, Math.floor(100 * chapterDownloadFraction(task)));
+}
+
+export function downloadBatchProgress(tasks: DownloadTask[], chapterIds: string[],
+  downloadedChapterIds: string[] = []): DownloadBatchProgress {
+  const chapters = new Set<string>(chapterIds);
+  const total = chapters.size;
+  let completed = 0;
+  let progress = 0;
+  for (const task of tasks) {
+    if (task.state === 'cancelled' || !chapters.delete(task.chapterId)) continue;
+    if (task.state === 'completed') completed++;
+    progress += chapterDownloadFraction(task);
+  }
+  for (const id of downloadedChapterIds) {
+    if (!chapters.delete(id)) continue;
+    completed++;
+    progress++;
+  }
+  const percent = total === 0 ? 0 : completed === total ? 100 : Math.min(99, Math.floor(progress * 100 / total));
+  return { percent, completed, total };
+}
+
+export function chapterDownloadLabel(task?: DownloadTask): string {
+  if (!task || task.state === 'cancelled') return '';
+  return `${chapterDownloadPercent(task)}%`;
+}
+
+export function downloadTaskStatusText(task: DownloadTask, waitingForWifi: boolean): string {
+  switch (task.state) {
+    case 'queued':
+      if (task.error === WAITING_FOR_DOWNLOAD_NETWORK) return WAITING_FOR_DOWNLOAD_NETWORK;
+      return waitingForWifi ? '等待 Wi-Fi' : '排队中';
+    case 'running': return '下载中';
+    case 'paused': return '已暂停';
+    case 'completed': return '已完成';
+    case 'failed': return '下载失败';
+    case 'cancelled': return '已取消';
+  }
+}
+
+export function chapterDownloadStatusText(chapter: ChapterSummary, tasks: DownloadTask[], waitingForWifi: boolean): string {
+  if (chapter.downloaded) return '';
+  const task = tasks.find((item: DownloadTask): boolean => item.chapterId === chapter.id);
+  if (!task || task.state === 'cancelled' || task.state === 'completed') return '';
+  return downloadTaskStatusText(task, waitingForWifi);
+}
+
+export function hasUnreflectedCompletedDownload(chapters: ChapterSummary[], tasks: DownloadTask[]): boolean {
+  const pending = new Set<string>(chapters.filter((chapter: ChapterSummary): boolean => !chapter.downloaded)
+    .map((chapter: ChapterSummary): string => chapter.id));
+  return tasks.some((task: DownloadTask): boolean => task.state === 'completed' && pending.has(task.chapterId));
+}
 
 export function moveDownloadSeries(tasks: DownloadTask[], mangaId: string, toTop: boolean): string[] {
   const selected: string[] = [];

@@ -1,21 +1,48 @@
 import util from '@ohos.util';
-import { ChapterSummary, DownloadState, DownloadTask, PageDescriptor } from '../domain/Models';
+import fs from '@ohos.file.fs';
+import { ChapterSummary, DownloadState, DownloadTask, PageDescriptor, ResolvedImageSource } from '../domain/Models';
 import { DownloadArchiveCommit, isManagedDownloadPath, LibraryRepository, managedDownloadUri, ReadDownloadProtection } from '../library/LibraryRepository';
 import { libraryRuntime } from '../data/LibraryRuntime';
 import { sourceRuntime } from '../source/SourceRuntime';
 import { imageRuntime } from './ImageRuntime';
-import { safeFileCopy, safeFileRename, safeFileStat, safeFileUnlink, safeFreeSpace } from '../platform/PlatformIo';
+import type { OnlineImageScope } from './ImageSourceResolver';
+import { safeFileCopy, safeFileMkdir, safeFileRename, safeFileStat, safeFileUnlink, safeFreeSpace } from '../platform/PlatformIo';
 import { nonEmptyFileSize } from './PersistPolicy';
 import { archiveDownloadedChapter } from './DownloadedCbz';
 import { checkDownloadedPages, localUriToPath } from './DownloadedFileCheck';
-import { storeChapterPagesIfMissing } from './ChapterPageStore';
-import { downloadErrorMessage, estimateDownloadBytes, isSpaceInsufficient, pagesNeedingDownload } from './DownloadPolicy';
+import { storeCurrentChapterPages, withChapterPageRefresh } from './ChapterPageStore';
+import { downloadErrorMessage, estimateDownloadBytes, isSpaceInsufficient, pagesNeedingDownload,
+  WAITING_FOR_DOWNLOAD_NETWORK } from './DownloadPolicy';
 import { chapterDownloadFolder, DEFAULT_DOWNLOAD_NAMING, DownloadNamingOptions } from './DownloadNaming';
 
 import type { ReadDownloadDeletion } from '../data/UpdatesPreferences';
 import { HttpTransportError, RequestCancellation } from '../source/rules/LegadoHttp';
 
-export const WAITING_FOR_DOWNLOAD_NETWORK: string = '等待网络连接';
+class DownloadRequest extends RequestCancellation {
+  private onlineRequests: number = 0;
+  interruptedByNetwork: boolean = false;
+
+  stopOnlineRequests(): void {
+    if (this.onlineRequests > 0) this.stopForNetwork();
+  }
+
+  private stopForNetwork(): void {
+    if (this.cancelled) return;
+    this.interruptedByNetwork = true;
+    this.cancel();
+  }
+
+  async runOnline<T>(networkAbsent: () => boolean, work: () => Promise<T>): Promise<T> {
+    if (networkAbsent()) this.stopForNetwork();
+    this.throwIfCancelled();
+    this.onlineRequests++;
+    try {
+      return await work();
+    } finally {
+      this.onlineRequests--;
+    }
+  }
+}
 
 class DownloadSourceSlots {
   private readonly waiters: (() => void)[] = [];
@@ -45,9 +72,10 @@ class DownloadSourceSlots {
 
 class DownloadRuntime {
   private readonly queueing: Set<string> = new Set();
+  private readonly pageRepairs: Map<string, Promise<void>> = new Map();
   private readonly deleting: Set<string> = new Set();
   private readonly running: Map<string, string> = new Map();
-  private readonly requestCancellation: Map<string, RequestCancellation> = new Map();
+  private readonly requestCancellation: Map<string, DownloadRequest> = new Map();
   private readonly assigning: Map<string, string> = new Map();
   private readonly sourceSlots: Map<string, DownloadSourceSlots> = new Map();
   private readonly interruptedSources: Set<string> = new Set();
@@ -57,10 +85,11 @@ class DownloadRuntime {
   private maxConcurrentSources: number = 5;
   private maxConcurrentPages: number = 5;
   private readonly activeStates: DownloadState[] = ['queued', 'running'];
+  private readonly resumableStates: DownloadState[] = ['paused', 'failed'];
   private readonly cancellableStates: DownloadState[] = ['queued', 'running', 'paused', 'failed'];
-  private changingQueue: boolean = false;
-  private reordering: boolean = false;
+  private queueChange?: Promise<void>;
   private queueOrderRevision: number = 0;
+  private bookBatchRevision: number = 0;
   private networkAllowed: () => boolean = () => true;
   private networkAbsent: () => boolean = () => false;
   private downloadNaming: () => Promise<DownloadNamingOptions> = () => Promise.resolve(DEFAULT_DOWNLOAD_NAMING);
@@ -72,6 +101,10 @@ class DownloadRuntime {
   private networkLossGeneration: number = 0;
   private foreground: boolean = true;
   private backgroundTaskActive: boolean = false;
+  private storageRecovery?: Promise<void>;
+  private queueRecovery?: Promise<void>;
+  private queueRecoveryTimer?: number;
+  private queueRecoveryRequested: boolean = false;
   /**
    * A path that is guaranteed to exist on the volume holding downloaded pages.
    * statvfs.getFreeSize('') throws `No such file or directory` on API 26, which
@@ -103,20 +136,32 @@ class DownloadRuntime {
   setForeground(foreground: boolean): void {
     this.foreground = foreground;
     if (foreground) this.refreshNetwork();
+    else this.cancelRestrictedTransfers();
   }
 
   setBackgroundTaskActive(active: boolean): void {
     if (this.backgroundTaskActive === active) return;
     this.backgroundTaskActive = active;
     if (active) this.refreshNetwork();
+    else this.cancelRestrictedTransfers();
+  }
+
+  private cancelRestrictedTransfers(): void {
+    if ((this.foreground || this.backgroundTaskActive) && this.networkAllowed()) {
+      if (this.networkAbsent()) this.requestCancellation.forEach((request: DownloadRequest) => request.stopOnlineRequests());
+      return;
+    }
+    this.requestCancellation.forEach((request: DownloadRequest) => request.cancel());
   }
 
   networkRouteLost(): void {
     this.networkLossGeneration++;
     this.running.forEach((source: string) => { this.interruptedSources.add(source); });
+    this.cancelRestrictedTransfers();
   }
 
   refreshNetwork(): void {
+    this.cancelRestrictedTransfers();
     if (this.networkRetry !== undefined) clearTimeout(this.networkRetry);
     this.networkRetry = undefined;
     this.pump();
@@ -124,6 +169,10 @@ class DownloadRuntime {
 
   waitingForNetwork(): boolean {
     return this.pending.size > 0 && !this.networkAllowed();
+  }
+
+  waitingForConnection(): boolean {
+    return this.waitingOffline.size > 0 && this.networkAbsent();
   }
 
   setTransferListener(listener?: () => void): void {
@@ -134,13 +183,52 @@ class DownloadRuntime {
     return this.running.size > 0 || this.queueing.size > 0;
   }
 
-  async enqueueChapter(mangaTitle: string, chapter: ChapterSummary, prioritize: boolean = false): Promise<void> {
-    const id: string = `download-${chapter.id}`;
-    if (this.deleting.has(id) || this.queueing.has(id) || this.pending.has(id) ||
-      (this.running.has(id) && !this.stopped.has(id))) return;
-    const repository: LibraryRepository = libraryRuntime.getRepository();
-    const task: DownloadTask = {
-      id,
+  bookDownloadRevision(): number {
+    return this.bookBatchRevision;
+  }
+
+  refreshBookDownloadProgress(): void {
+    this.bookBatchRevision++;
+    this.transferListener?.();
+  }
+
+  enqueueBookDownload(mangaId: string, mangaTitle: string, chapters: ChapterSummary[]): Promise<void> {
+    if (chapters.length === 0) return Promise.resolve();
+    return this.runQueueChange(async () => {
+      const targets = chapters.filter((chapter: ChapterSummary): boolean => !chapter.downloaded)
+        .map((chapter: ChapterSummary): DownloadTask => this.downloadTask(mangaTitle, chapter));
+      if (targets.some((task: DownloadTask): boolean => this.deleting.has(task.id) || this.queueing.has(task.id))) {
+        throw new Error('部分章节的下载状态正在修改，请稍后重试');
+      }
+      for (const target of targets) this.queueing.add(target.id);
+      try {
+        const repository = libraryRuntime.getRepository();
+        const tasks = await repository.runInTransaction(async (writer: LibraryRepository): Promise<DownloadTask[]> => {
+          const current = new Map<string, DownloadTask>();
+          for (const task of await writer.listDownloadTasks()) current.set(task.id, task);
+          for (const target of targets) {
+            await this.saveQueuedTask(writer, target, current.get(target.id));
+          }
+          await writer.saveBookDownloadBatch(mangaId, chapters.map((chapter: ChapterSummary): string => chapter.id));
+          return writer.listDownloadTasks();
+        });
+        this.refreshBookDownloadProgress();
+        const ids = new Set(targets.map((task: DownloadTask): string => task.id));
+        for (const task of tasks) {
+          if (ids.has(task.id) && this.activeStates.includes(task.state) &&
+            (!this.running.has(task.id) || this.stopped.has(task.id)) &&
+            !this.pending.has(task.id)) this.start(task);
+        }
+        this.reorderPending(tasks.map((task: DownloadTask): string => task.id));
+      } finally {
+        for (const target of targets) this.queueing.delete(target.id);
+      }
+    });
+  }
+
+  private downloadTask(mangaTitle: string, chapter: ChapterSummary): DownloadTask {
+    return {
+      id: `download-${chapter.id}`,
       mangaId: chapter.mangaId,
       chapterId: chapter.id,
       mangaTitle,
@@ -150,12 +238,31 @@ class DownloadRuntime {
       totalPages: chapter.pageCount,
       updatedAt: Date.now()
     };
+  }
+
+  private saveQueuedTask(repository: LibraryRepository, task: DownloadTask, current?: DownloadTask): Promise<void> {
+    if (current && this.activeStates.includes(current.state)) return Promise.resolve();
+    if (current && this.resumableStates.includes(current.state)) {
+      return repository.updateDownloadTask(task.id, 'queued', undefined, undefined, undefined, [current.state]);
+    }
+    return repository.saveDownloadTask(task);
+  }
+
+  async enqueueChapter(mangaTitle: string, chapter: ChapterSummary,
+    mode: 'manual' | 'prioritize' | 'automatic' = 'manual'): Promise<void> {
+    const task = this.downloadTask(mangaTitle, chapter);
+    const id = task.id;
+    if (this.deleting.has(id) || this.queueing.has(id) || this.pending.has(id) ||
+      (this.running.has(id) && !this.stopped.has(id))) return;
+    const repository: LibraryRepository = libraryRuntime.getRepository();
     this.queueing.add(id);
     try {
-      await repository.saveDownloadTask(task);
-      const queued = (await repository.listDownloadTasks()).find((item: DownloadTask) => item.id === id);
+      const current = await repository.getDownloadTask(id);
+      if (mode === 'automatic' && current) return;
+      await this.saveQueuedTask(repository, task, current);
+      const queued = await repository.getDownloadTask(id);
       if (queued?.state === 'queued') {
-        if (prioritize) {
+        if (mode === 'prioritize') {
           try {
             await this.prioritizeChapter(queued, true);
           } catch (_) {
@@ -177,24 +284,40 @@ class DownloadRuntime {
     const targetUri = managedDownloadUri(page, directory);
     if (!targetUri || targetUri.endsWith('.cbz') || targetUri === replacementUri) return;
     const id = `download-${chapterId}`;
-    if (this.deleting.has(id) || this.queueing.has(id) || this.pending.has(id) || this.running.has(id)) return;
-    this.queueing.add(id);
-    const target = targetUri.substring(7);
-    const staged = `${target}.${util.generateRandomUUID()}.tmp`;
+    const previous = this.pageRepairs.get(id) ?? Promise.resolve();
+    const repair = previous.catch(() => {}).then(async (): Promise<void> => {
+      await this.waitForStorageRecovery();
+      if (this.deleting.has(id) || this.queueing.has(id) || this.pending.has(id) || this.running.has(id)) return;
+      this.queueing.add(id);
+      const target = targetUri.substring(7);
+      const staged = `${target}.${util.generateRandomUUID()}.tmp`;
+      try {
+        const source = replacementUri.substring(7);
+        const size = nonEmptyFileSize(await safeFileStat(source));
+        if (size === undefined) return;
+        await safeFileMkdir(target.substring(0, target.lastIndexOf('/')));
+        await safeFileCopy(source, staged);
+        if (nonEmptyFileSize(await safeFileStat(staged)) !== size) return;
+        const repository = libraryRuntime.getRepository();
+        const pages = await repository.listPages(chapterId);
+        if (!pages.some((current: PageDescriptor) => current.index === page.index &&
+          current.url === page.url && current.localUri === targetUri &&
+          JSON.stringify(current.headers) === JSON.stringify(page.headers))) return;
+        await safeFileRename(staged, target);
+        if ((await checkDownloadedPages(pages, directory)).complete) {
+          await repository.reconcileCompletedDownloads(chapterId, pages.length, pages.length, pages);
+          this.refreshBookDownloadProgress();
+        }
+      } finally {
+        await safeFileUnlink(staged);
+        this.queueing.delete(id);
+      }
+    });
+    this.pageRepairs.set(id, repair);
     try {
-      const source = replacementUri.substring(7);
-      const size = nonEmptyFileSize(await safeFileStat(source));
-      if (size === undefined) return;
-      await safeFileCopy(source, staged);
-      if (nonEmptyFileSize(await safeFileStat(staged)) !== size) return;
-      const pages = await libraryRuntime.getRepository().listPages(chapterId);
-      if (!pages.some((current: PageDescriptor) => current.index === page.index &&
-        current.url === page.url && current.localUri === targetUri &&
-        JSON.stringify(current.headers) === JSON.stringify(page.headers))) return;
-      await safeFileRename(staged, target);
+      await repair;
     } finally {
-      await safeFileUnlink(staged);
-      this.queueing.delete(id);
+      if (this.pageRepairs.get(id) === repair) this.pageRepairs.delete(id);
     }
   }
 
@@ -269,6 +392,7 @@ class DownloadRuntime {
       return retained ? 'detached' : 'removed';
     } finally {
       this.deleting.delete(id);
+      this.refreshBookDownloadProgress();
     }
   }
 
@@ -276,29 +400,22 @@ class DownloadRuntime {
     await this.stopTask(task, 'cancelled');
   }
 
-  async cancelQueue(mangaId?: string): Promise<void> {
-    if (this.changingQueue) return;
-    this.changingQueue = true;
-    const repository = libraryRuntime.getRepository();
-    try {
+  cancelQueue(mangaId?: string): Promise<void> {
+    return this.runQueueChange(async (): Promise<void> => {
+      const repository = libraryRuntime.getRepository();
       const tasks = (await repository.listDownloadTasks()).filter((task: DownloadTask): boolean =>
         this.cancellableStates.includes(task.state) && (mangaId === undefined || task.mangaId === mangaId));
       await this.stopQueueTasks(repository, tasks, 'cancelled');
-    } finally {
-      this.changingQueue = false;
-      this.pump();
-    }
+    });
   }
 
   async pauseTask(task: DownloadTask): Promise<void> {
     await this.stopTask(task, 'paused');
   }
 
-  async changeQueue(state: 'paused' | 'queued' | 'retryFailed'): Promise<void> {
-    if (this.changingQueue) return;
-    this.changingQueue = true;
-    const repository = libraryRuntime.getRepository();
-    try {
+  changeQueue(state: 'paused' | 'queued' | 'retryFailed'): Promise<void> {
+    return this.runQueueChange(async (): Promise<void> => {
+      const repository = libraryRuntime.getRepository();
       const tasks = await repository.listDownloadTasks();
       if (state === 'paused') {
         const active = tasks.filter((task: DownloadTask) => this.activeStates.includes(task.state));
@@ -306,13 +423,21 @@ class DownloadRuntime {
       } else {
         const expected: DownloadState = state === 'retryFailed' ? 'failed' : 'paused';
         for (const task of tasks) {
-          if (task.state === expected) await this.resumeTask(task, [expected]);
+          if (task.state === expected) await this.resumeQueuedTask(task, [expected]);
         }
       }
-    } finally {
-      this.changingQueue = false;
+    });
+  }
+
+  private runQueueChange(change: () => Promise<void>): Promise<void> {
+    const operation = (this.queueChange ?? Promise.resolve()).then(change);
+    const tail = operation.catch(() => {});
+    this.queueChange = tail;
+    return operation.finally(() => {
+      if (this.queueChange !== tail) return;
+      this.queueChange = undefined;
       this.pump();
-    }
+    });
   }
 
   private async stopQueueTasks(repository: LibraryRepository, tasks: DownloadTask[],
@@ -340,7 +465,10 @@ class DownloadRuntime {
         if (this.activeStates.includes(task.state)) this.start(task);
       }
     }
-    if (failed) throw new Error(state === 'paused' ? '部分任务未能暂停' : '部分任务未能取消');
+    if (failed) {
+      const target = tasks.length === 1 ? '下载任务' : '部分任务';
+      throw new Error(state === 'paused' ? `${target}未能暂停` : `${target}未能取消`);
+    }
   }
 
   async prioritizeChapter(task: DownloadTask, newlyQueued: boolean = false): Promise<void> {
@@ -350,18 +478,17 @@ class DownloadRuntime {
       .map((item: DownloadTask) => item.id)], newlyQueued ? task : undefined);
   }
 
-  async reorderQueue(ids: string[], newlyQueued?: DownloadTask): Promise<void> {
-    const repository = libraryRuntime.getRepository();
-    this.reordering = true;
-    try {
+  reorderQueue(ids: string[], newlyQueued?: DownloadTask): Promise<void> {
+    return this.runQueueChange(async (): Promise<void> => {
+      const repository = libraryRuntime.getRepository();
       await repository.reorderDownloads(ids);
       this.queueOrderRevision++;
-      if (newlyQueued) this.pending.set(newlyQueued.id, newlyQueued);
+      if (newlyQueued) {
+        const current = await repository.getDownloadTask(newlyQueued.id);
+        if (current?.state === 'queued') this.pending.set(current.id, current);
+      }
       this.reorderPending(ids);
-    } finally {
-      this.reordering = false;
-      this.pump();
-    }
+    });
   }
 
   private reorderPending(ids: string[]): void {
@@ -377,41 +504,74 @@ class DownloadRuntime {
     pending.forEach((task: DownloadTask, id: string) => this.pending.set(id, task));
   }
 
-  private async stopTask(task: DownloadTask, state: 'paused' | 'cancelled'): Promise<void> {
-    this.pending.delete(task.id);
-    this.waitingOffline.delete(task.id);
-    const cancellation = this.requestCancellation.get(task.id);
-    if (cancellation) this.stopped.add(task.id);
-    const expected = state === 'paused' ? this.activeStates : this.cancellableStates;
-    await libraryRuntime.getRepository().updateDownloadTask(task.id, state, undefined, undefined, undefined, expected);
-    cancellation?.cancel();
-    this.pump();
+  private stopTask(task: DownloadTask, state: 'paused' | 'cancelled'): Promise<void> {
+    return this.runQueueChange(() => this.stopQueueTasks(libraryRuntime.getRepository(), [task], state));
   }
 
-  async resumeTask(task: DownloadTask, expected: DownloadState[] = ['paused', 'failed']): Promise<void> {
+  resumeTask(task: DownloadTask, expected: DownloadState[] = this.resumableStates): Promise<void> {
+    return this.runQueueChange(() => this.resumeQueuedTask(task, expected));
+  }
+
+  private async resumeQueuedTask(task: DownloadTask, expected: DownloadState[]): Promise<void> {
     if (this.deleting.has(task.id) || this.queueing.has(task.id)) return;
     const repository: LibraryRepository = libraryRuntime.getRepository();
     this.queueing.add(task.id);
     try {
       await repository.updateDownloadTask(task.id, 'queued', undefined, undefined, undefined, expected);
-      this.waitingOffline.delete(task.id);
-      this.start(task);
+      const current = await repository.getDownloadTask(task.id);
+      if (current?.state === 'queued') {
+        this.waitingOffline.delete(task.id);
+        this.start(current);
+      }
     } finally {
       this.queueing.delete(task.id);
     }
   }
 
-  async recover(): Promise<void> {
+  recover(): Promise<void> {
+    if (!this.queueRecovery) {
+      this.queueRecoveryRequested = false;
+      this.queueRecovery = this.waitForStorageRecovery()
+        .then(() => this.runQueueChange(() => this.restoreActiveTasks()))
+        .catch((error: Error) => {
+          this.queueRecoveryRequested = true;
+          throw error;
+        }).finally(() => {
+          this.queueRecovery = undefined;
+          this.pump();
+        });
+    }
+    return this.queueRecovery;
+  }
+
+  waitingForStorage(): boolean {
+    return this.queueRecoveryRequested || this.queueRecoveryTimer !== undefined;
+  }
+
+  private scheduleQueueRecovery(): void {
+    if (this.queueRecoveryTimer !== undefined || this.queueRecovery || (!this.foreground && !this.backgroundTaskActive)) return;
+    this.queueRecoveryTimer = setTimeout(() => {
+      this.queueRecoveryTimer = undefined;
+      if (this.foreground || this.backgroundTaskActive) {
+        this.recover().catch((error: Error) => console.warn(`Download queue recovery failed: ${error.message}`));
+      }
+    }, 2000);
+  }
+
+  private async restoreActiveTasks(): Promise<void> {
     const repository: LibraryRepository = libraryRuntime.getRepository();
     const tasks: DownloadTask[] = await repository.listDownloadTasks();
     for (const task of tasks) {
       if (task.state !== 'queued' && task.state !== 'running') continue;
+      if (this.running.has(task.id) || this.pending.has(task.id) || this.deleting.has(task.id) ||
+        this.queueing.has(task.id)) continue;
       if (task.state === 'running' && !this.networkAllowed()) {
         await repository.updateDownloadTask(task.id, 'queued', undefined, undefined, undefined, ['running']);
       }
       if (task.error === WAITING_FOR_DOWNLOAD_NETWORK) this.waitingOffline.add(task.id);
-      this.start(task);
+      this.pending.set(task.id, task);
     }
+    this.reorderPending(tasks.map((task: DownloadTask): string => task.id));
   }
 
   private start(task: DownloadTask): void {
@@ -422,11 +582,15 @@ class DownloadRuntime {
 
   private pump(): void {
     this.transferListener?.();
-    if (this.changingQueue || this.reordering) return;
+    if (this.queueRecoveryRequested) {
+      this.scheduleQueueRecovery();
+      return;
+    }
+    if (this.queueChange || this.queueRecovery ||
+      (!this.foreground && !this.backgroundTaskActive)) return;
     const waitingForWifi = this.waitingForNetwork();
-    const canResume = this.foreground || this.backgroundTaskActive;
-    const offline = this.waitingOffline.size > 0 && (!canResume || this.networkAbsent());
-    if (waitingForWifi || (offline && canResume)) {
+    const offline = this.waitingForConnection();
+    if (waitingForWifi || offline) {
       if (this.networkRetry === undefined) this.networkRetry = setTimeout(() => {
         this.networkRetry = undefined;
         this.pump();
@@ -456,9 +620,9 @@ class DownloadRuntime {
       this.pending.delete(id);
       this.running.set(id, source);
       this.assigning.set(source, id);
-      const cancellation = new RequestCancellation();
+      const cancellation = new DownloadRequest();
       this.requestCancellation.set(id, cancellation);
-      this.run(task, slots, cancellation).finally(() => {
+      const finish = (): void => {
         this.requestCancellation.delete(id);
         this.running.delete(id);
         this.stopped.delete(id);
@@ -468,6 +632,11 @@ class DownloadRuntime {
           this.interruptedSources.delete(source);
         }
         this.pump();
+      };
+      this.run(task, slots, cancellation).then(finish, (error: Error) => {
+        console.warn(`Download worker could not update the queue: ${error.message}`);
+        this.queueRecoveryRequested = true;
+        finish();
       });
     }
   }
@@ -482,15 +651,16 @@ class DownloadRuntime {
 
   private async canContinue(repository: LibraryRepository, taskId: string): Promise<boolean> {
     if (this.stopped.has(taskId)) return false;
-    const tasks = await repository.listDownloadTasks();
-    const task = tasks.find((item: DownloadTask): boolean => item.id === taskId);
+    const task = await repository.getDownloadTask(taskId);
     if (this.stopped.has(taskId) || !task || !this.activeStates.includes(task.state)) return false;
-    if (this.networkAllowed()) return true;
-    await this.requeueForNetwork(repository, taskId);
+    const request = this.requestCancellation.get(taskId);
+    if ((this.foreground || this.backgroundTaskActive) &&
+      !request?.cancelled && this.networkAllowed()) return true;
+    await this.requeueDownload(repository, taskId, request?.interruptedByNetwork ? WAITING_FOR_DOWNLOAD_NETWORK : undefined);
     return false;
   }
 
-  private async requeueForNetwork(repository: LibraryRepository, taskId: string, error?: string): Promise<void> {
+  private async requeueDownload(repository: LibraryRepository, taskId: string, error?: string): Promise<void> {
     await repository.updateDownloadTask(taskId, 'queued', undefined, error, undefined, this.activeStates);
     while (!this.stopped.has(taskId)) {
       const revision = this.queueOrderRevision;
@@ -515,6 +685,59 @@ class DownloadRuntime {
     return this.spaceProbePath.length > 0 ? `${this.spaceProbePath}/mihon-downloads/` : undefined;
   }
 
+  private waitForStorageRecovery(): Promise<void> {
+    const directory = this.managedDirectory();
+    if (directory === undefined) return Promise.resolve();
+    if (!this.storageRecovery) {
+      this.storageRecovery = this.cleanUnreferencedDownloads(directory).catch(() => {
+        console.warn('下载文件清理未完成，将在下次启动时重试');
+      });
+    }
+    return this.storageRecovery;
+  }
+
+  private async isDownloadDirectory(path: string): Promise<boolean> {
+    try { return (await fs.lstat(path)).isDirectory(); }
+    catch (_) { return false; }
+  }
+
+  private async cleanUnreferencedDownloads(directory: string): Promise<void> {
+    await libraryRuntime.waitUntilReady();
+    const database = libraryRuntime.getDatabase();
+    const root = directory.substring(0, directory.length - 1);
+    if (!database || !await this.isDownloadDirectory(root)) return;
+    let relativePaths: string[];
+    try { relativePaths = await fs.listFile(root, { recursion: true, filter: { suffix: ['.img', '.cbz', '.tmp'] } }); }
+    catch (error) { throw error instanceof Error ? error : new Error('无法扫描下载目录'); }
+    const directories = new Map<string, boolean>();
+    let references: Set<string> | undefined;
+    let scanned = 0;
+    for (const relativePath of relativePaths) {
+      if (++scanned % 512 === 0) {
+        await new Promise<void>((resolve: () => void) => setTimeout(resolve, 0));
+      }
+      const path = `${root}${relativePath}`;
+      if (references?.has(path)) continue;
+      const managed = path.replace(/\.img\.(?:copy|[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12})\.tmp$/, '.img')
+        .replace(/\.cbz\.tmp$/, '.cbz');
+      if (!isManagedDownloadPath(managed, directory)) continue;
+      if (!references) {
+        references = await database.listManagedFileReferences(root);
+        if (references.has(path)) continue;
+      }
+      const parts = path.substring(directory.length).split('/');
+      if (parts.length === 3) {
+        const manga = `${directory}${parts[0]}`;
+        const chapter = `${manga}/${parts[1]}`;
+        if (!directories.has(manga)) directories.set(manga, await this.isDownloadDirectory(manga));
+        if (!directories.get(manga)) continue;
+        if (!directories.has(chapter)) directories.set(chapter, await this.isDownloadDirectory(chapter));
+        if (!directories.get(chapter)) continue;
+      }
+      await safeFileUnlink(path);
+    }
+  }
+
   private async chapterFolder(repository: LibraryRepository, task: DownloadTask, pages: PageDescriptor[],
     directory: string | undefined): Promise<string> {
     if (directory) {
@@ -534,8 +757,9 @@ class DownloadRuntime {
     return imageRuntime.downloadChapterFolder(task.mangaId, name);
   }
 
-  private async run(task: DownloadTask, slots: DownloadSourceSlots, cancellation: RequestCancellation): Promise<void> {
+  private async run(task: DownloadTask, slots: DownloadSourceSlots, cancellation: DownloadRequest): Promise<void> {
     const chapterGeneration = this.networkLossGeneration;
+    await this.waitForStorageRecovery();
     const repository: LibraryRepository = libraryRuntime.getRepository();
     let completed: number = 0;
     let totalPages: number = task.totalPages;
@@ -543,18 +767,37 @@ class DownloadRuntime {
     try {
       if (!await this.canContinue(repository, task.id)) return;
       let pages = await repository.listPages(task.chapterId);
-      if (pages.length === 0) {
+      const managedDirectory = this.managedDirectory();
+      let initial = await checkDownloadedPages(pages, managedDirectory);
+      const refreshManifest = await sourceRuntime.needsFreshChapterPages(task.mangaId, pages);
+      if (!pages.some((page: PageDescriptor): boolean => !!page.url || !!page.localUri) ||
+        (refreshManifest && !initial.complete)) {
         if (!await this.canContinue(repository, task.id)) return;
-        await repository.updateDownloadTask(task.id, 'running', 0, undefined, undefined, this.activeStates);
+        completed = pages.length - pagesNeedingDownload(pages, initial.missing).length;
+        await repository.updateDownloadTask(task.id, 'running', completed, undefined, undefined, this.activeStates);
         if (!await this.canContinue(repository, task.id)) return;
-        const resolved = await sourceRuntime.getChapterPages(task.mangaId, task.chapterId);
-        if (!await this.canContinue(repository, task.id)) return;
-        pages = await storeChapterPagesIfMissing(repository, task.chapterId, resolved);
+        const refreshed = await withChapterPageRefresh(task.chapterId, async (): Promise<PageDescriptor[]> => {
+          failedFetchGeneration = this.networkLossGeneration;
+          const resolved = await cancellation.runOnline<PageDescriptor[]>(this.networkAbsent,
+            () => sourceRuntime.getChapterPages(task.mangaId, task.chapterId, cancellation));
+          failedFetchGeneration = undefined;
+          return resolved;
+        }, async (resolved: PageDescriptor[], isCurrent: boolean): Promise<PageDescriptor[] | undefined> => {
+          if (!await this.canContinue(repository, task.id)) return undefined;
+          if (!isCurrent) return repository.listPages(task.chapterId);
+          if (resolved.length === 0) throw new Error('来源未返回本章可下载的页面');
+          const chapters = await repository.listChapters(task.mangaId);
+          const chapter = chapters.find((entry: ChapterSummary): boolean => entry.id === task.chapterId);
+          if (!chapter) throw new Error('下载章节不存在');
+          if (!await this.canContinue(repository, task.id)) return undefined;
+          return storeCurrentChapterPages(repository, chapter, resolved);
+        });
+        if (!refreshed) return;
+        pages = refreshed;
+        initial = await checkDownloadedPages(pages, managedDirectory);
       }
       totalPages = pages.length;
       if (totalPages === 0) throw new Error('来源未返回本章可下载的页面');
-      const managedDirectory = this.managedDirectory();
-      const initial = await checkDownloadedPages(pages, managedDirectory);
       const remaining = pagesNeedingDownload(pages, initial.missing);
       completed = pages.length - remaining.length;
       const free = remaining.length > 0 ? await this.freeSpace() : undefined;
@@ -575,6 +818,15 @@ class DownloadRuntime {
       let routeChanged = false;
       let pageError: Error | undefined;
       let commitTail: Promise<void> = Promise.resolve();
+      const sourceScope = sourceRuntime.imageRequestScope(task.mangaId);
+      const onlineScope: OnlineImageScope = (page, work, request) => {
+        if (chapterGeneration !== this.networkLossGeneration) {
+          interrupted = true;
+          routeChanged = true;
+          return Promise.reject(new Error(WAITING_FOR_DOWNLOAD_NETWORK));
+        }
+        return cancellation.runOnline<ResolvedImageSource>(this.networkAbsent, () => sourceScope(page, work, request));
+      };
       const downloadPages = async (): Promise<void> => {
         while (!interrupted && nextPage < remaining.length) {
           const page = remaining[nextPage++];
@@ -586,16 +838,12 @@ class DownloadRuntime {
               interrupted = true;
               return;
             }
-            if (chapterGeneration !== this.networkLossGeneration) {
-              interrupted = true;
-              routeChanged = true;
-              return;
-            }
             assignedPages++;
             if (assignedPages === remaining.length) this.releaseChapterBarrier(task.id);
             fetchGeneration = this.networkLossGeneration;
             const source = await imageRuntime.resolve(page, undefined, true,
-              async (): Promise<boolean> => !interrupted && await this.canContinue(repository, task.id), cancellation);
+              async (): Promise<boolean> => !interrupted && await this.canContinue(repository, task.id), cancellation,
+              undefined, onlineScope);
             fetchGeneration = undefined;
             if (interrupted || !await this.canContinue(repository, task.id)) {
               interrupted = true;
@@ -605,9 +853,13 @@ class DownloadRuntime {
             localUri = savedUri;
             const commit = commitTail.then(async (): Promise<boolean> => {
               if (interrupted || this.stopped.has(task.id)) return false;
-              const result = await repository.commitDownloadedPage(task.id, task.chapterId, page, savedUri, completed + 1);
+              const oldUri = managedDirectory ? managedDownloadUri(page, managedDirectory) : undefined;
+              const retired: string[] = [];
+              const result = await repository.commitDownloadedPage(task.id, task.chapterId, page, savedUri, completed + 1,
+                oldUri ? retired : undefined);
               if (result === 'changed') throw new Error('章节页面已更新，请重试下载');
               if (result !== 'saved') return false;
+              for (const uri of retired) await safeFileUnlink(localUriToPath(uri));
               completed++;
               return true;
             });
@@ -642,7 +894,7 @@ class DownloadRuntime {
       await Promise.all(workers);
       if (pageError) throw pageError;
       if (routeChanged && !this.stopped.has(task.id)) {
-        await this.requeueForNetwork(repository, task.id, WAITING_FOR_DOWNLOAD_NETWORK);
+        await this.requeueDownload(repository, task.id, WAITING_FOR_DOWNLOAD_NETWORK);
       }
       if (interrupted) return;
       const stored: PageDescriptor[] = await repository.listPages(task.chapterId);
@@ -666,7 +918,19 @@ class DownloadRuntime {
         await safeFileUnlink(localUriToPath(archive.uri));
         return;
       }
-      const result = await repository.finishDownload(task.id, task.chapterId, stored, completed, totalPages, allLocal, archive);
+      let result: 'saved' | 'stopped' | 'changed';
+      try {
+        result = await repository.finishDownload(task.id, task.chapterId, stored, completed, totalPages, allLocal, archive);
+      } catch (error) {
+        if (archive) {
+          const uri = archive.uri;
+          const current = await repository.listPages(task.chapterId).catch((): undefined => undefined);
+          if (current && !current.some((page: PageDescriptor): boolean => page.localUri === uri || page.url === uri)) {
+            await safeFileUnlink(localUriToPath(uri));
+          }
+        }
+        throw error instanceof Error ? error : new Error(String(error));
+      }
       if (archive && managedDirectory) {
         if (result !== 'saved') await safeFileUnlink(localUriToPath(archive.uri));
         else for (const uri of archive.retired) {
@@ -680,7 +944,7 @@ class DownloadRuntime {
       if (!await this.canContinue(repository, task.id)) return;
       if (failedFetchGeneration !== undefined && error instanceof HttpTransportError &&
         (this.networkAbsent() || failedFetchGeneration !== this.networkLossGeneration)) {
-        await this.requeueForNetwork(repository, task.id, WAITING_FOR_DOWNLOAD_NETWORK);
+        await this.requeueDownload(repository, task.id, WAITING_FOR_DOWNLOAD_NETWORK);
         return;
       }
       const message: string = downloadErrorMessage(error instanceof Error ? error : new Error(String(error)), free);

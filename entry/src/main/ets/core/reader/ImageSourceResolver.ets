@@ -1,4 +1,9 @@
 import { PageDescriptor, ResolvedImageSource } from '../domain/Models';
+import type { RequestCancellation } from '../source/rules/LegadoHttp';
+
+export type OnlineImageScope =
+  (page: PageDescriptor, work: (cancellation?: RequestCancellation) => Promise<ResolvedImageSource>,
+    cancellation?: RequestCancellation) => Promise<ResolvedImageSource>;
 
 export interface ImageSourceResolver {
   resolve(page: PageDescriptor): Promise<ResolvedImageSource>;

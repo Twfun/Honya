@@ -1,7 +1,7 @@
 {
   "modelVersion": "5.0.4",
   "name": "honya",
-  "version": "0.1.3",
+  "version": "0.1.6",
   "description": "Honya, a HarmonyOS manga reader based on Mihon",
   "main": "",
   "author": "Honya contributors",

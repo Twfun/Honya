@@ -33,6 +33,11 @@ export interface RuleRepositoryRecord {
   readonly cachedIndexJson?: string;
 }
 
+export interface RuleFormatRequirements {
+  readonly contentFormat?: string;
+  readonly imageFormat?: string;
+}
+
 export interface RemoteRuleMeta {
   readonly id: string;
   readonly name: string;
@@ -47,6 +52,7 @@ export interface RemoteRuleMeta {
   readonly iconUrl?: string;
   readonly nsfw?: boolean;
   readonly contentWarning?: RuleContentWarning;
+  readonly requiredFormats?: RuleFormatRequirements;
 }
 
 export interface RemoteRuleIndex {
@@ -88,6 +94,7 @@ export interface KazumiComicRule {
   readonly detailCover?: string;
   readonly detailAuthor?: string;
   readonly detailIntro?: string;
+  readonly detailAliases?: string;
   readonly detailStatus?: string;
   readonly detailTags?: string;
   readonly tocUrl?: string;
@@ -111,6 +118,7 @@ export interface RepoRuleDisplayItem {
   readonly installedVersion?: string;
   readonly installedVersionCode?: number;
   readonly enabled: boolean;
+  readonly compatibilityIssue?: string;
 }
 
 export function resolveSafeRepoRuleUrl(rawRuleUrl: string, indexUrl: string): string {
@@ -124,6 +132,26 @@ export function resolveSafeRepoRuleUrl(rawRuleUrl: string, indexUrl: string): st
 
 export function normalizeRepositoryUrl(rawUrl: string): string {
   return parseSafeHttpUrl(rawUrl.trim()).href;
+}
+
+function parseRequiredFormat(value: Object | undefined, id: string, field: string): string | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'string' || !RULE_ID_PATTERN.test(value)) {
+    throw new Error(`规则 ${id} 的 requiredFormats.${field} 无效`);
+  }
+  return value;
+}
+
+function parseRequiredFormats(raw: Object | undefined, id: string): RuleFormatRequirements | undefined {
+  if (raw === undefined) return undefined;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error(`规则 ${id} 的 requiredFormats 必须是对象`);
+  }
+  const fields = raw as Record<string, Object | undefined>;
+  return {
+    contentFormat: parseRequiredFormat(fields['contentFormat'], id, 'contentFormat'),
+    imageFormat: parseRequiredFormat(fields['imageFormat'], id, 'imageFormat')
+  };
 }
 
 export function parseRepositoryIndexJson(text: string, indexUrl: string): RemoteRuleIndex {
@@ -171,7 +199,7 @@ export function parseRepositoryIndexJson(text: string, indexUrl: string): Remote
     if (!name) throw new Error(`规则 ${id} 缺少 name`);
     const rawBase = typeof item['baseUrl'] === 'string' ? item['baseUrl'].trim() : '';
     if (!rawBase) throw new Error(`规则 ${id} 缺少 baseUrl`);
-    const baseUrl = parseSafeHttpUrl(rawBase).origin;
+    const base = parseSafeHttpUrl(rawBase);
     const rawRuleUrl = typeof item['ruleUrl'] === 'string' ? item['ruleUrl'].trim() : '';
     if (!rawRuleUrl) throw new Error(`规则 ${id} 缺少 ruleUrl`);
     const ruleUrl = resolveSafeRepoRuleUrl(rawRuleUrl, indexUrl);
@@ -206,7 +234,7 @@ export function parseRepositoryIndexJson(text: string, indexUrl: string): Remote
       id,
       name,
       lang,
-      baseUrl,
+      baseUrl: rawSchema === 'legado-v3' ? base.href : base.origin,
       version,
       versionCode,
       schema: rawSchema,
@@ -215,7 +243,8 @@ export function parseRepositoryIndexJson(text: string, indexUrl: string): Remote
       description: typeof item['description'] === 'string' ? item['description'].trim() : undefined,
       iconUrl,
       nsfw: nsfwFlag,
-      contentWarning
+      contentWarning,
+      requiredFormats: parseRequiredFormats(item['requiredFormats'], id)
     });
   }
   return { formatVersion: 1, repoName, updatedAt, rules };

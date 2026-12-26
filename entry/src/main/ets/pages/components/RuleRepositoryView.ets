@@ -1,3 +1,4 @@
+import { emitter } from '@kit.BasicServicesKit';
 import { SearchKeyboardAvoidance } from './SearchKeyboardAvoidance';
 import { showPageAlert } from './PageDialogs';
 import { SHEET_RESIZE_MOTION, pageMotion } from './PageMotion';
@@ -8,19 +9,83 @@ import { LegadoImportResult } from '../../core/source/LegadoSourceImporter';
 import {
   RepoRuleDisplayItem,
   RuleContentWarning,
-  RuleRepositoryRecord
+  RuleRepositoryRecord,
+  formatRuleLanguageName
 } from '../../core/source/RuleRepositoryModels';
 import {
   filterAndGroupRepoRules,
-  RepoRuleFilterResult,
+  RepoRuleCounts,
+  RepoRuleFilterOptions,
   RepoRuleLanguageCount,
   RepoRuleSection,
+  RepoRuleUpdateResult,
   RepoStateFilter,
   ruleRepositoryRuntime
 } from '../../core/source/RuleRepositoryRuntime';
 import { sourcePreferences } from '../../core/data/SourcePreferences';
+import { appTimeFormatter, DEFAULT_SYSTEM_TIME_DISPLAY, SystemTimeDisplay } from '../../core/data/AppearancePreferences';
 import { sourceRuntime } from '../../core/source/SourceRuntime';
 import { SourceLogo } from './SourceLogo';
+
+export const RULE_REPOSITORY_CHANGED: string = 'honya.ruleRepositoryChanged';
+let nextRuleRepositoryViewId: number = 0;
+
+const PEPPER_CARROT_DEMO_SOURCES_JSON: string = `[
+  {
+    "bookSourceName": "小辣椒与萝卜头 (Pepper & Carrot · CC-BY 4.0)",
+    "bookSourceUrl": "https://www.peppercarrot.com/cn/",
+    "bookSourceGroup": "开源示例 (CC-BY 4.0)",
+    "bookSourceComment": "David Revoy 创作的开源免费漫画（CC-BY 4.0 授权）",
+    "bookSourceType": 2,
+    "exploreUrl": "全部剧集 (简体中文)::/cn/webcomics/peppercarrot.html",
+    "ruleExplore": {
+      "bookList": "@css:html",
+      "name": "@css:.gallery-page-container .teaser h2@text",
+      "bookUrl": "@css:a.translabutton.active@href",
+      "coverUrl": ".gallery-page-container figure.thumbnail img@index.0@src"
+    },
+    "ruleBookInfo": {
+      "name": "@css:.gallery-page-container .teaser h2@text",
+      "coverUrl": ".gallery-page-container figure.thumbnail img@index.0@src",
+      "intro": "@css:.gallery-page-container .teaser .text-glow@text"
+    },
+    "ruleToc": {
+      "chapterList": "@css:.gallery-page-container figure.thumbnail figcaption",
+      "chapterName": "@css:a@text",
+      "chapterUrl": "@css:a@href"
+    },
+    "ruleContent": {
+      "content": "@css:.webcomic-page img[title]@src"
+    }
+  },
+  {
+    "bookSourceName": "Pepper & Carrot (Official English · CC-BY 4.0)",
+    "bookSourceUrl": "https://www.peppercarrot.com/en/",
+    "bookSourceGroup": "Open Source Demo (CC-BY 4.0)",
+    "bookSourceComment": "Official free & open-source webcomic by David Revoy (CC-BY 4.0).",
+    "bookSourceType": 2,
+    "exploreUrl": "All Episodes (English)::/en/webcomics/peppercarrot.html",
+    "ruleExplore": {
+      "bookList": "@css:html",
+      "name": "@css:.gallery-page-container .teaser h2@text",
+      "bookUrl": "@css:a.translabutton.active@href",
+      "coverUrl": ".gallery-page-container figure.thumbnail img@index.0@src"
+    },
+    "ruleBookInfo": {
+      "name": "@css:.gallery-page-container .teaser h2@text",
+      "coverUrl": ".gallery-page-container figure.thumbnail img@index.0@src",
+      "intro": "@css:.gallery-page-container .teaser .text-glow@text"
+    },
+    "ruleToc": {
+      "chapterList": "@css:.gallery-page-container figure.thumbnail figcaption",
+      "chapterName": "@css:a@text",
+      "chapterUrl": "@css:a@href"
+    },
+    "ruleContent": {
+      "content": "@css:.webcomic-page img[title]@src"
+    }
+  }
+]`;
 
 @Component
 export struct RuleRepositoryView {
@@ -30,11 +95,14 @@ export struct RuleRepositoryView {
   @Prop managerOnly: boolean = false;
   @Prop inSheet: boolean = false;
   @Prop backHandlerKey: string = 'extensionDetails';
-  onSourcesChanged: () => void = () => {};
+  @Prop @Watch('applyDirectorySearch') directorySearch: string = '';
   onOpenSource: (sourceId: string) => void = (_sourceId: string): void => {};
 
-  @StorageProp('windowBp') private windowBp: string = 'compact';
+  @State private resultsWidth: number = 0;
   @StorageProp('appBottomInset') private bottomInset: number = 0;
+  @StorageProp('systemTimeDisplay') private systemTimeDisplay: SystemTimeDisplay = DEFAULT_SYSTEM_TIME_DISPLAY;
+  @StorageProp('appThemeSuccess') private themeSuccess: string = '#126735';
+  @StorageProp('appThemeError') private themeError: string = '#AD241D';
   @StorageProp('appThemeBg') private themeBg: string = '#FFFBFE';
   @StorageProp('appThemeShellBg') private themeShellBg: string = '#FFFBFE';
   @StorageProp('appThemeCardBg') private themeCardBg: string = '#F3EDF7';
@@ -59,7 +127,6 @@ export struct RuleRepositoryView {
   @State private selectedLanguages: string[] = [];
   @State private allowSafe: boolean = true;
   @State private allowMixed: boolean = true;
-  @State private allowNsfw: boolean = false;
   @State private updatingAll: boolean = false;
   @State private busyRuleId: string = '';
   @State private busyRepoUrl: string = '';
@@ -73,12 +140,21 @@ export struct RuleRepositoryView {
   @State private availableLanguages: RepoRuleLanguageCount[] = [];
   @State private filteredSections: RepoRuleSection[] = [];
   @State private filteredCount: number = 0;
+  @State private counts: RepoRuleCounts = { all: 0, updates: 0, installed: 0, available: 0 };
   @State private languageFilterExpanded: boolean = false;
   @State private contentFilterExpanded: boolean = false;
   @State private collapsedSections: string[] = [];
   private loadedInitialContentWarnings: boolean = false;
+  private readonly viewId: number = ++nextRuleRepositoryViewId;
+  private mounted: boolean = false;
+  private reloadRequest: number = 0;
+  private readonly onRepositoryChanged = (event: emitter.GenericEventData<number>): void => {
+    if (event.data !== this.viewId) this.reload(false);
+  };
 
   aboutToAppear(): void {
+    this.mounted = true;
+    emitter.on<number>(RULE_REPOSITORY_CHANGED, this.onRepositoryChanged);
     backDispatcher.register(this.backHandlerKey, (): boolean => {
       if (this.addRepoOpen) {
         this.addRepoOpen = false;
@@ -94,10 +170,14 @@ export struct RuleRepositoryView {
       }
       return false;
     });
+    this.applyDirectorySearch();
     this.reload();
   }
 
   aboutToDisappear(): void {
+    this.mounted = false;
+    this.reloadRequest++;
+    emitter.off<number>(RULE_REPOSITORY_CHANGED, this.onRepositoryChanged);
     backDispatcher.remove(this.backHandlerKey);
   }
 
@@ -107,27 +187,40 @@ export struct RuleRepositoryView {
   }
 
   private async reload(showLoading: boolean = true): Promise<void> {
+    if (!this.mounted) return;
+    const request = ++this.reloadRequest;
     if (showLoading) this.loading = true;
     try {
       await sourceRuntime.waitUntilReady();
+      const allowed = this.loadedInitialContentWarnings ? undefined :
+        await sourcePreferences.getAllowedContentWarnings().catch((): string[] | undefined => undefined);
+      const repositories = await ruleRepositoryRuntime.listRepositories();
+      const rules = await ruleRepositoryRuntime.listAvailableRules();
+      const localRules = await sourceRuntime.listLegadoRules();
+      if (request !== this.reloadRequest) return;
       if (!this.loadedInitialContentWarnings) {
         this.loadedInitialContentWarnings = true;
-        try {
-          const allowed = await sourcePreferences.getAllowedContentWarnings();
+        if (allowed) {
           this.allowSafe = allowed.includes('safe');
           this.allowMixed = allowed.includes('mixed');
-          this.allowNsfw = false;
-        } catch (_) {}
+        }
       }
-      this.repositories = await ruleRepositoryRuntime.listRepositories();
-      this.rules = await ruleRepositoryRuntime.listAvailableRules();
-      this.localRules = await sourceRuntime.listLegadoRules();
+      this.repositories = repositories;
+      this.rules = rules;
+      this.localRules = localRules;
+      if (this.selectedRepoFilter && !repositories.some((repo: RuleRepositoryRecord): boolean =>
+        repo.url === this.selectedRepoFilter)) this.selectedRepoFilter = '';
       this.applyFilters();
     } catch (error) {
-      this.setStatus(error instanceof Error ? error.message : String(error), true);
+      if (request === this.reloadRequest) this.setStatus(error instanceof Error ? error.message : String(error), true);
     } finally {
-      if (showLoading) this.loading = false;
+      if (request === this.reloadRequest) this.loading = false;
     }
+  }
+
+  private reloadAfterChange(showLoading: boolean = true): Promise<void> {
+    emitter.emit<number>(RULE_REPOSITORY_CHANGED, { data: this.viewId });
+    return this.reload(showLoading);
   }
 
   private async handleAddRepository(): Promise<void> {
@@ -144,7 +237,7 @@ export struct RuleRepositoryView {
       this.newRepoUrl = '';
       this.addRepoOpen = false;
       this.setStatus(`已订阅「${record.name}」`);
-      await this.reload();
+      await this.reloadAfterChange();
     } catch (error) {
       this.setStatus(error instanceof Error ? error.message : String(error), true);
     } finally {
@@ -158,7 +251,7 @@ export struct RuleRepositoryView {
     this.setStatus('');
     try {
       const errors: string[] = await ruleRepositoryRuntime.refreshAllEnabled();
-      await this.reload();
+      await this.reloadAfterChange();
       if (errors.length > 0) {
         this.setStatus(`部分仓库刷新失败：${errors.join('；')}`, true);
       } else if (this.repositories.some((repo: RuleRepositoryRecord): boolean => repo.enabled)) {
@@ -182,14 +275,14 @@ export struct RuleRepositoryView {
       this.setStatus(error instanceof Error ? error.message : String(error), true);
     } finally {
       this.busyRepoUrl = '';
-      await this.reload();
+      await this.reloadAfterChange();
     }
   }
 
   private async handleToggleRepoEnabled(repo: RuleRepositoryRecord, enabled: boolean): Promise<void> {
     try {
       await ruleRepositoryRuntime.setRepositoryEnabled(repo.url, enabled);
-      await this.reload();
+      await this.reloadAfterChange();
     } catch (error) {
       this.setStatus(error instanceof Error ? error.message : String(error), true);
     }
@@ -204,9 +297,8 @@ export struct RuleRepositoryView {
         value: '移除',
         action: () => {
           ruleRepositoryRuntime.removeRepository(repo.url).then(() => {
-            if (this.selectedRepoFilter === repo.url) this.selectedRepoFilter = '';
             this.setStatus(`已移除「${repo.name}」`);
-            return this.reload();
+            return this.reloadAfterChange();
           }).catch((error: Error) => this.setStatus(error.message, true));
         }
       }
@@ -214,14 +306,14 @@ export struct RuleRepositoryView {
   }
 
   private async handleInstallOrUpdate(item: RepoRuleDisplayItem): Promise<void> {
-    if (this.busyRuleId) return;
+    if (this.busyRuleId || this.updatingAll || item.compatibilityIssue) return;
     this.busyRuleId = item.sourceId;
     try {
-      await ruleRepositoryRuntime.installOrUpdateRule(item.repoUrl, item.meta);
-      await this.reload(false);
-      this.onSourcesChanged();
+      await ruleRepositoryRuntime.installListedRule(item, this.selectedRepoFilter === '');
+      await this.reloadAfterChange(false);
       this.setStatus(item.state === 'update_available' ? `已更新「${item.meta.name}」` : `已安装「${item.meta.name}」`);
     } catch (error) {
+      await this.reloadAfterChange(false);
       this.setStatus(error instanceof Error ? error.message : String(error), true);
     } finally {
       this.busyRuleId = '';
@@ -233,10 +325,13 @@ export struct RuleRepositoryView {
     this.updatingAll = true;
     this.setStatus('');
     try {
-      const updatedCount: number = await ruleRepositoryRuntime.updateAllPending();
-      await this.reload(false);
-      this.onSourcesChanged();
-      this.setStatus(updatedCount > 0 ? `已批量更新 ${updatedCount} 个图源` : '没有待更新的图源');
+      const result: RepoRuleUpdateResult = await ruleRepositoryRuntime.updateAllPending(this.ruleFilters());
+      await this.reloadAfterChange(false);
+      if (result.errors.length > 0) {
+        this.setStatus(`已更新 ${result.updated} 个，${result.errors.length} 个未更新：${result.errors[0]}`, true);
+      } else {
+        this.setStatus(result.updated > 0 ? `已批量更新 ${result.updated} 个图源` : '没有待更新的图源');
+      }
     } catch (error) {
       this.setStatus(error instanceof Error ? error.message : String(error), true);
     } finally {
@@ -262,8 +357,7 @@ export struct RuleRepositoryView {
     this.setStatus('');
     try {
       await ruleRepositoryRuntime.uninstallRule(sourceId);
-      await this.reload(false);
-      this.onSourcesChanged();
+      await this.reloadAfterChange(false);
       this.setStatus(`已卸载「${name}」`);
     } catch (error) {
       this.setStatus(error instanceof Error ? error.message : String(error), true);
@@ -291,8 +385,7 @@ export struct RuleRepositoryView {
       if (result.imported > 0) parts.push(`已导入 ${result.imported} 个图源`);
       if (result.scriptOnly > 0) parts.push(`${result.scriptOnly} 个含脚本（不执行）`);
       if (result.errors.length > 0) parts.push(result.errors.join('；'));
-      await this.reload();
-      this.onSourcesChanged();
+      await this.reloadAfterChange();
       this.setStatus(parts.length > 0 ? parts.join('；') : '没有可导入的规则', result.imported === 0);
     } catch (error) {
       this.setStatus(error instanceof Error ? error.message : String(error), true);
@@ -320,25 +413,55 @@ export struct RuleRepositoryView {
     }
   }
 
+  private async importOpenSourceDemoRules(): Promise<void> {
+    if (this.jsonBusy) return;
+    this.jsonBusy = true;
+    this.setStatus('');
+    try {
+      const result: LegadoImportResult = await sourceRuntime.importLegadoJson(PEPPER_CARROT_DEMO_SOURCES_JSON);
+      await this.reloadAfterChange();
+      this.setStatus(
+        result.imported > 0
+          ? `已导入开源示范源（CC-BY 4.0）：${result.names.join(' / ')}，可返回「图源」标签体验阅读`
+          : '开源示范源导入失败',
+        result.imported === 0
+      );
+    } catch (error) {
+      this.setStatus(error instanceof Error ? error.message : String(error), true);
+    } finally {
+      this.jsonBusy = false;
+    }
+  }
+
   private enabledContentWarnings(): RuleContentWarning[] {
     const warnings: RuleContentWarning[] = [];
     if (this.allowSafe) warnings.push('safe');
     if (this.allowMixed) warnings.push('mixed');
-    if (this.allowNsfw) warnings.push('nsfw');
     return warnings;
   }
 
-  private applyFilters(): void {
-    const result: RepoRuleFilterResult = filterAndGroupRepoRules(this.rules, {
+  private ruleFilters(): RepoRuleFilterOptions {
+    return {
       query: this.searchQuery,
       stateFilter: this.stateFilter,
       repoUrl: this.selectedRepoFilter,
       enabledLanguages: this.selectedLanguages,
       enabledContentWarnings: this.enabledContentWarnings()
-    });
+    };
+  }
+
+  private applyFilters(): void {
+    const result = filterAndGroupRepoRules(this.rules, this.ruleFilters());
+    this.counts = result.counts;
     this.availableLanguages = result.availableLanguages;
     this.filteredSections = result.sections;
     this.filteredCount = result.items.length;
+  }
+
+  private applyDirectorySearch(): void {
+    if (!this.directorySearch.trim()) return;
+    this.searchQuery = this.directorySearch.trim();
+    this.applyFilters();
   }
 
   private toggleLanguageFilter(lang: string): void {
@@ -391,19 +514,8 @@ export struct RuleRepositoryView {
   }
 
   private ruleKey(item: RepoRuleDisplayItem): string {
-    return `${item.repoUrl}:${item.meta.id}:${item.state}:${item.meta.versionCode}:${item.enabled}:${this.busyRuleId === item.sourceId}:${item.meta.iconUrl ?? ''}:${item.meta.description ?? ''}`;
-  }
-
-  private updateCount(): number {
-    return this.rules.filter((item: RepoRuleDisplayItem): boolean => item.state === 'update_available').length;
-  }
-
-  private installedCount(): number {
-    return this.rules.filter((item: RepoRuleDisplayItem): boolean => item.state !== 'not_installed').length;
-  }
-
-  private availableCount(): number {
-    return this.rules.filter((item: RepoRuleDisplayItem): boolean => item.state === 'not_installed').length;
+    return JSON.stringify([item.repoUrl, item.meta, item.sourceId, item.state, item.enabled,
+      this.busyRuleId === item.sourceId, item.compatibilityIssue]);
   }
 
   private hostLabel(url: string): string {
@@ -413,8 +525,7 @@ export struct RuleRepositoryView {
   private formatSyncTime(ts: number): string {
     if (!ts) return '未同步';
     const d = new Date(ts);
-    const pad = (n: number): string => String(n).padStart(2, '0');
-    return `${d.getMonth() + 1}/${d.getDate()} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    return `${d.getMonth() + 1}/${d.getDate()} ${appTimeFormatter(this.systemTimeDisplay).format(d)}`;
   }
 
   @Builder
@@ -423,7 +534,7 @@ export struct RuleRepositoryView {
       Row() {
         Text(this.notice)
           .fontSize(13)
-          .fontColor(this.isError ? '#B3261E' : '#15803D')
+          .fontColor(this.isError ? this.themeError : this.themeSuccess)
           .layoutWeight(1)
         Text('✕')
           .fontSize(14)
@@ -435,24 +546,24 @@ export struct RuleRepositoryView {
       .padding({ left: 14, right: 10, top: 8, bottom: 8 })
       .backgroundColor(this.themeCardBg)
       .borderRadius(10)
-      .border({ width: 1, color: this.isError ? '#B3261E' : this.themeBorder })
+      .border({ width: 1, color: this.isError ? this.themeError : this.themeBorder })
       .margin({ bottom: 10 })
     }
   }
 
   @Builder
-  private addRepoCard() {
-    if (this.addRepoOpen || this.managerOnly) {
+  private addRepoCard(inManager: boolean) {
+    if (inManager || (this.addRepoOpen && !this.showRepoManager)) {
       Column({ space: 10 }) {
         Text('订阅规则仓库').fontSize(15).fontWeight(FontWeight.Medium).fontColor(this.themeText)
         Text('输入规则仓库订阅地址，添加后即可浏览并安装漫画图源。')
           .fontSize(12).fontColor(this.themeSubtext)
-        TextInput({ placeholder: 'https://example.com/repo.json', text: this.newRepoUrl })
+        TextInput({ placeholder: '输入规范 HTTPS 规则仓库索引地址 (如 index.json)', text: this.newRepoUrl })
           .width('100%').height(42)
           .onChange((value: string) => { this.newRepoUrl = value; })
           .onSubmit(() => { this.handleAddRepository(); })
         Row({ space: 8 }) {
-          if (!this.managerOnly) {
+          if (!inManager) {
             Button('取消').fontSize(13).height(36)
               .backgroundColor(this.themeBg).fontColor(this.themeText)
               .onClick(() => { this.addRepoOpen = false; })
@@ -486,16 +597,17 @@ export struct RuleRepositoryView {
   private repoManagerView() {
     Column() {
       Row({ space: 8 }) {
-        Button('‹')
-          .fontSize(24).width(44).height(44).padding(0)
-          .backgroundColor(Color.Transparent).fontColor(this.themeText)
+        Button({ type: ButtonType.Circle }) {
+          SymbolGlyph($r('sys.symbol.arrow_left')).fontSize(20).fontColor([this.themeText])
+        }
+          .width(44).height(44).padding(0).backgroundColor(Color.Transparent)
           .accessibilityText('返回')
           .onClick(() => {
             if (this.managerOnly) this.closeRepositoryView();
             else this.showRepoManager = false;
           })
         Text('图源规则仓库').fontSize(19).fontWeight(FontWeight.Medium).fontColor(this.themeText)
-          .layoutWeight(1)
+          .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
         Button(this.refreshing ? '同步中' : '全部同步')
           .fontSize(12).height(34)
           .backgroundColor(this.themePrimaryContainer).fontColor(this.themePrimary)
@@ -503,12 +615,12 @@ export struct RuleRepositoryView {
           .onClick(() => { this.handleRefreshAll(); })
       }
       .width('100%').height(this.inSheet ? 64 : this.embedded ? 44 : 52)
-      .padding({ left: this.inSheet ? 16 : 4, right: this.inSheet ? 16 : 12 })
+      .alignItems(VerticalAlign.Center).padding({ left: 16, right: 16 })
 
       Scroll() {
         Column({ space: 10 }) {
           this.noticeBanner()
-          this.addRepoCard()
+          this.addRepoCard(true)
 
           if (this.repositories.length === 0) {
             Column({ space: 8 }) {
@@ -530,7 +642,7 @@ export struct RuleRepositoryView {
                     Text(repo.url).fontSize(12).fontColor(this.themeSubtext)
                       .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
                     Text(repo.lastError ? `上次同步失败：${repo.lastError}` : `上次同步：${this.formatSyncTime(repo.lastSyncedAt)}`)
-                      .fontSize(11).fontColor(repo.lastError ? '#B3261E' : this.themeSubtext)
+                      .fontSize(11).fontColor(repo.lastError ? this.themeError : this.themeSubtext)
                       .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
                   }.alignItems(HorizontalAlign.Start).layoutWeight(1)
                   Toggle({ type: ToggleType.Switch, isOn: repo.enabled })
@@ -548,7 +660,7 @@ export struct RuleRepositoryView {
                     .onClick(() => { this.handleRefreshOne(repo.url); })
                   Button('移除订阅')
                     .fontSize(12).height(32)
-                    .backgroundColor(Color.Transparent).fontColor('#B3261E')
+                    .backgroundColor(Color.Transparent).fontColor(this.themeError)
                     .onClick(() => { this.confirmRemoveRepo(repo); })
                 }.width('100%').justifyContent(FlexAlign.End)
               }
@@ -586,9 +698,16 @@ export struct RuleRepositoryView {
                       .fontSize(12).fontColor(this.themeSubtext).maxLines(1)
                       .textOverflow({ overflow: TextOverflow.Ellipsis })
                   }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+                  Button('打开')
+                    .fontSize(12).height(30)
+                    .backgroundColor(this.themePrimaryContainer).fontColor(this.themePrimary)
+                    .onClick(() => {
+                      this.showRepoManager = false;
+                      this.onOpenSource(item.sourceId);
+                    })
                   Button('卸载')
                     .fontSize(12).height(30)
-                    .backgroundColor(Color.Transparent).fontColor('#B3261E')
+                    .backgroundColor(Color.Transparent).fontColor(this.themeError)
                     .onClick(() => { this.confirmUninstallRule(item.sourceId, item.name); })
                 }.width('100%').padding({ top: 6, bottom: 6 })
               }, (item: StoredLegadoSource) =>
@@ -611,76 +730,58 @@ export struct RuleRepositoryView {
 
   @Builder
   private ruleCard(item: RepoRuleDisplayItem) {
-    Column({ space: 8 }) {
+    Column({ space: 4 }) {
       Row({ space: 12 }) {
-        SourceLogo({ iconUrl: item.meta.iconUrl ?? '', title: item.meta.name, logoSize: 44, cornerRadius: 10 })
+        SourceLogo({ iconUrl: item.meta.iconUrl ?? '', title: item.meta.name, logoSize: 40, cornerRadius: 10 })
         Column({ space: 4 }) {
-          Row({ space: 6 }) {
-            Text(item.meta.name).fontSize(15).fontWeight(FontWeight.Medium).fontColor(this.themeText)
-              .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
-            Text(item.meta.lang || 'all')
-              .fontSize(11).fontColor(this.themePrimary)
-              .padding({ left: 7, right: 7, top: 2, bottom: 2 })
-              .backgroundColor(this.themePrimaryContainer).borderRadius(8)
+          Row({ space: 8 }) {
+            Text(item.meta.name).fontSize(16).fontWeight(FontWeight.Medium).fontColor(this.themeText)
+              .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
+            Text(formatRuleLanguageName(item.meta.lang || 'all'))
+              .fontSize(12).fontColor(this.themeSubtext).maxLines(1)
           }.width('100%')
-
-          Text(item.meta.baseUrl)
-            .fontSize(12).fontColor(this.themePrimary).opacity(0.85).maxLines(1)
+          Text(item.meta.baseUrl.split('?')[0]).fontSize(12).fontColor(this.themeSubtext).maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis }).width('100%')
         }.alignItems(HorizontalAlign.Start).layoutWeight(1)
       }.width('100%').alignItems(VerticalAlign.Center)
 
-      if (item.meta.description) {
-        Text(item.meta.description)
-          .fontSize(12.5).lineHeight(18).fontColor(this.themeSubtext)
-          .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis }).width('100%')
+      if (item.compatibilityIssue) {
+        Text(item.state === 'not_installed' ? item.compatibilityIssue : `新版不兼容 · ${item.compatibilityIssue}`)
+          .fontSize(12).fontColor(this.themeSubtext).maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
+          .width('100%')
       }
 
       Row({ space: 8 }) {
-        Text(item.state === 'update_available'
-          ? `${item.repoName} · v${item.installedVersion ?? '0'} → v${item.meta.version}`
-          : `${item.repoName} · v${item.meta.version}`)
-          .fontSize(11)
-          .fontColor(item.state === 'update_available' ? this.themePrimary : this.themeSubtext)
-          .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
-
         if (this.busyRuleId === item.sourceId) {
-          Row() { LoadingProgress().width(22).height(22) }.height(32)
+          LoadingProgress().width(22).height(22).accessibilityText('正在处理图源').margin({ right: 12 })
         } else if (item.state === 'not_installed') {
-          Button('安装')
-            .fontSize(12).height(32).padding({ left: 14, right: 14 })
-            .backgroundColor(this.themePrimary).fontColor(this.themeOnPrimary)
-            .borderRadius(16)
-            .onClick(() => { this.handleInstallOrUpdate(item); })
-        } else if (item.state === 'update_available') {
-          Button('卸载')
-            .fontSize(12).height(32).padding({ left: 10, right: 10 })
-            .backgroundColor(Color.Transparent).fontColor('#B3261E')
-            .onClick(() => { this.confirmUninstallRule(item.sourceId, item.meta.name); })
-          Button('更新')
-            .fontSize(12).height(32).padding({ left: 14, right: 14 })
-            .backgroundColor(this.themePrimary).fontColor(this.themeOnPrimary)
-            .borderRadius(16)
+          Button(item.compatibilityIssue ? '不兼容' : (item.meta.requiredFormats ? '安装' : '检查并安装'))
+            .fontSize(13).height(36).padding({ left: 14, right: 14 })
+            .backgroundColor(item.compatibilityIssue ? this.themePrimaryContainer : this.themePrimary)
+            .fontColor(item.compatibilityIssue ? this.themeSubtext : this.themeOnPrimary)
+            .enabled(!item.compatibilityIssue && !this.updatingAll)
             .onClick(() => { this.handleInstallOrUpdate(item); })
         } else {
+          if (item.state === 'update_available') {
+            Button(item.meta.requiredFormats ? '更新' : '检查并更新')
+              .fontSize(13).height(36).padding({ left: 14, right: 14 })
+              .backgroundColor(this.themePrimary).fontColor(this.themeOnPrimary)
+              .enabled(!this.updatingAll)
+              .onClick(() => { this.handleInstallOrUpdate(item); })
+          }
           Button('卸载')
-            .fontSize(12).height(32).padding({ left: 10, right: 10 })
+            .fontSize(13).height(36).padding({ left: 10, right: 10 })
             .backgroundColor(Color.Transparent).fontColor(this.themeSubtext)
             .onClick(() => { this.confirmUninstallRule(item.sourceId, item.meta.name); })
           Button('打开')
-            .fontSize(12).height(32).padding({ left: 14, right: 14 })
-            .backgroundColor(this.themePrimaryContainer).fontColor(this.themePrimary)
-            .borderRadius(16)
+            .fontSize(13).height(36).padding({ left: 14, right: 14 })
+            .backgroundColor(this.themePrimaryContainer).fontColor(this.themeText)
             .onClick(() => { this.onOpenSource(item.sourceId); })
         }
-      }.width('100%').alignItems(VerticalAlign.Center)
+      }.width('100%').height(36).justifyContent(FlexAlign.End)
     }
-    .width('100%')
-    .padding(14)
-    .backgroundColor(this.themeCardBg)
-    .borderRadius(14)
-    .border({ width: 1, color: item.state === 'update_available' ? this.themePrimary : this.themeBorder })
-    .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.98 })
+    .width('100%').padding({ left: 12, right: 12, top: 8, bottom: 4 })
+    .backgroundColor(this.themeCardBg).borderRadius(14)
   }
 
   @Builder
@@ -744,17 +845,56 @@ export struct RuleRepositoryView {
       this.noticeBanner()
 
       if (this.loading) {
-        this.addRepoCard()
+        this.addRepoCard(false)
         LoadingProgress().width(32).height(32).margin({ top: 48 })
       } else if (this.repositories.length === 0) {
         Scroll() {
           Column() {
-            this.addRepoCard()
+            this.addRepoCard(false)
+            if (this.localRules.length > 0) {
+              Column({ space: 10 }) {
+                Row() {
+                  Text(`已导入图源规则 (${this.localRules.length})`)
+                    .fontSize(15).fontWeight(FontWeight.Medium).fontColor(this.themeText).layoutWeight(1)
+                  Text('立即可读').fontSize(12).fontColor(this.themePrimary)
+                }.width('100%')
+                ForEach(this.localRules, (item: StoredLegadoSource) => {
+                  Row({ space: 8 }) {
+                    Column({ space: 2 }) {
+                      Text(item.name).fontSize(14).fontWeight(FontWeight.Medium).fontColor(this.themeText)
+                        .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+                      Text(this.hostLabel(item.baseUrl))
+                        .fontSize(12).fontColor(this.themeSubtext).maxLines(1)
+                        .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+                    Button('卸载')
+                      .fontSize(12).height(32).padding({ left: 10, right: 10 })
+                      .backgroundColor(Color.Transparent).fontColor(this.themeError)
+                      .onClick(() => { this.confirmUninstallRule(item.sourceId, item.name); })
+                    Button('打开')
+                      .fontSize(12).height(32).padding({ left: 14, right: 14 })
+                      .backgroundColor(this.themePrimary).fontColor(this.themeOnPrimary)
+                      .borderRadius(16)
+                      .onClick(() => { this.onOpenSource(item.sourceId); })
+                  }.width('100%').padding({ top: 6, bottom: 6 })
+                }, (item: StoredLegadoSource) =>
+                  `${item.sourceId}:${item.name}:${item.updatedAt}:${item.version ?? ''}:${item.schemaType ?? ''}`)
+              }
+              .width('100%').padding(16).margin({ top: 12 })
+              .backgroundColor(this.themeCardBg).borderRadius(16)
+              .border({ width: 1, color: this.themeBorder }).alignItems(HorizontalAlign.Start)
+            }
             Column({ space: 14 }) {
-              Text('暂无已订阅的规则仓库')
+              Text(this.localRules.length > 0 ? '订阅更多规则仓库' : '暂无已订阅的规则仓库')
                 .fontSize(18).fontWeight(FontWeight.Medium).fontColor(this.themeText)
-              Text('添加规则仓库订阅地址，即可浏览漫画站点清单并一键安装或更新，也可以直接导入本地图源规则。')
+              Text('可一键导入合法开源示范漫画《小辣椒与萝卜头 (Pepper & Carrot · CC-BY 4.0)》立即体验阅读功能，或添加您自己的规则仓库 / 导入本地 JSON 规则。')
                 .fontSize(13).fontColor(this.themeSubtext).textAlign(TextAlign.Center)
+              Button(this.jsonBusy ? '正在导入示范源…' : '一键体验开源示范源 (Pepper & Carrot · CC-BY 4.0)')
+                .fontSize(13).height(40).padding({ left: 18, right: 18 })
+                .backgroundColor(this.themePrimaryContainer).fontColor(this.themePrimary)
+                .borderRadius(20)
+                .enabled(!this.jsonBusy)
+                .onClick(() => { this.importOpenSourceDemoRules(); })
               Row({ space: 10 }) {
                 Button('添加规则仓库')
                   .fontSize(14).height(40).padding({ left: 18, right: 18 })
@@ -777,7 +917,7 @@ export struct RuleRepositoryView {
           .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
           .onClick(() => { if (!this.addRepoOpen) this.getUIContext().getFocusController().clearFocus(); })
       } else {
-        this.addRepoCard()
+        this.addRepoCard(false)
         this.marketplaceResults()
       }
     }
@@ -839,7 +979,6 @@ export struct RuleRepositoryView {
         Row({ space: 8 }) {
           this.contentFilterChip('safe', '全年龄', this.allowSafe)
           this.contentFilterChip('mixed', '混合', this.allowMixed)
-          this.contentFilterChip('nsfw', '成人', this.allowNsfw)
         }
         .width('100%')
       }
@@ -859,7 +998,6 @@ export struct RuleRepositoryView {
       .onClick(() => {
         if (warning === 'safe') this.allowSafe = !this.allowSafe;
         else if (warning === 'mixed') this.allowMixed = !this.allowMixed;
-        else this.allowNsfw = !this.allowNsfw;
         this.applyFilters();
       })
   }
@@ -907,7 +1045,7 @@ export struct RuleRepositoryView {
         ForEach(this.filteredSections.map((section: RepoRuleSection): string => section.key), (key: string) => {
           ListItemGroup({ header: () => this.sectionHeader(this.sectionByKey(key)), space: 10 }) {
             if (!this.isSectionCollapsed(key)) {
-              if (this.windowBp === 'compact') {
+              if (this.resultsWidth < 640) {
                 ForEach(this.sectionByKey(key).items, (item: RepoRuleDisplayItem) => {
                   ListItem() {
                     this.ruleCard(item)
@@ -938,7 +1076,8 @@ export struct RuleRepositoryView {
           }
         }, (key: string) => key)
       }
-      .width('100%')
+      .width('100%').constraintSize({ maxWidth: 1120 }).alignSelf(ItemAlign.Center)
+      .onSizeChange((_: SizeOptions, size: SizeOptions) => { this.resultsWidth = Number(size.width); })
       .layoutWeight(1)
       .contentEndOffset(this.bottomSpacing)
       .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
@@ -949,13 +1088,9 @@ export struct RuleRepositoryView {
   @Builder
   private filterChip(key: RepoStateFilter) {
     Button(
-      key === 'all'
-        ? `全部 (${this.rules.length})`
-        : key === 'updates'
-          ? `可更新 (${this.updateCount()})`
-          : key === 'installed'
-            ? `已安装 (${this.installedCount()})`
-            : `可安装 (${this.availableCount()})`
+      key === 'all' ? `全部 (${this.counts.all})` :
+        key === 'updates' ? `待更新 (${this.counts.updates})` :
+          key === 'installed' ? `已安装 (${this.counts.installed})` : `未安装 (${this.counts.available})`
     )
       .fontSize(12).height(30).padding({ left: 12, right: 12 })
       .backgroundColor(this.stateFilter === key ? this.themePrimary : this.themeCardBg)

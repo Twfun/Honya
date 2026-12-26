@@ -1,3 +1,4 @@
+import { rcp } from '@kit.RemoteCommunicationKit';
 import http from '@ohos.net.http';
 import url from '@ohos.url';
 import util from '@ohos.util';
@@ -120,6 +121,8 @@ export class HttpTransportError extends Error {
   constructor(message: string) { super(message); }
 }
 
+export class IncompleteHttpTransferError extends HttpTransportError {}
+
 interface NativeHttpError {
   readonly code?: number;
   readonly message?: string;
@@ -131,12 +134,47 @@ export interface HopResponse {
   readonly result?: string | Object | ArrayBuffer;
 }
 
+export class HttpResponseError extends Error implements HopResponse {
+  readonly responseCode: number;
+  readonly header: Record<string, string>;
+
+  constructor(origin: string, response: HopResponse) {
+    super(`规则源请求失败：HTTP ${response.responseCode}（${origin}）`);
+    this.responseCode = response.responseCode;
+    this.header = {
+      'date': httpResponseHeader(response, 'date'),
+      'retry-after': httpResponseHeader(response, 'retry-after'),
+      'x-ratelimit-retry-after': httpResponseHeader(response, 'x-ratelimit-retry-after')
+    };
+  }
+}
+
 export function isHttpRedirect(status: number): boolean {
   return status === 301 || status === 302 || status === 303 || status === 307 || status === 308;
 }
 
 export function httpResponseHeader(response: HopResponse, name: string): string {
   return httpHeader(response.header, name);
+}
+
+function parseHttpDate(header: string): number {
+  if (!/^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)[a-z]*[, ]/i.test(header)) return Number.NaN;
+  return Date.parse(header.includes(',') ? header : `${header} GMT`);
+}
+
+export function httpResponseTime(response: HopResponse): number {
+  const time = parseHttpDate(httpResponseHeader(response, 'date'));
+  return Number.isFinite(time) ? time : Date.now();
+}
+
+export function retryAfterMilliseconds(response: HopResponse): number | undefined {
+  const header = httpResponseHeader(response, 'retry-after');
+  if (/^\d+$/.test(header)) {
+    const delay = Number(header) * 1000;
+    return Number.isSafeInteger(Date.now() + delay) ? delay : undefined;
+  }
+  const time = parseHttpDate(header);
+  return Number.isFinite(time) ? Math.max(0, time - httpResponseTime(response)) : undefined;
 }
 
 function httpHeader(raw: Object, name: string): string {
@@ -166,6 +204,30 @@ export function parseHttpUrl(address: string, base?: string): url.URL {
   return target;
 }
 
+export function publicWebAddress(address: string, preserveFragment: boolean = false): string {
+  try {
+    const link = parseHttpUrl(address);
+    const sensitiveKey = /^(?:(?:(?:access|refresh|id)[_-]?)?token|auth(?:orization)?|api[_-]?key|key|pass(?:word)?|session(?:id)?|sign(?:ature)?)$/i;
+    let sensitive = false;
+    const checkKey = (_value: string, key: string): void => { if (sensitiveKey.test(key)) sensitive = true; };
+    link.params.forEach(checkKey);
+    if (sensitive) return '';
+    const fragmentIndex = preserveFragment ? address.indexOf('#') : -1;
+    if (fragmentIndex >= 0) {
+      const fragment = address.substring(fragmentIndex + 1);
+      if (fragment.includes('=')) new url.URLParams(fragment.replace(/\?/g, '&')).forEach(checkKey);
+      if (!sensitive) link.hash = fragment;
+    }
+    return link.href;
+  } catch (_) {
+    return '';
+  }
+}
+
+export function publicWebUsesDomStorage(address: string): boolean {
+  return address.startsWith('https://h5.mangatoon.mobi/') || address.startsWith('https://www.creative-comic.tw/');
+}
+
 /** Reuse the path only across an explicitly mapped origin. */
 export function rebaseMappedHttpPath(address: string, oldOrigin: string, targetOrigin: string): string {
   if (!/^https?:\/\//i.test(address)) return address;
@@ -188,6 +250,16 @@ export function resolveHttpRedirect(currentUrl: string, location: string,
     }
   }
   return target.href;
+}
+
+export function headersForOtherOrigin(headers: Record<string, string>, referer: string): Record<string, string> {
+  const result: Record<string, string> = {};
+  for (const key of Object.keys(headers)) {
+    if (['accept', 'accept-language', 'user-agent'].includes(key.toLowerCase())) result[key] = headers[key];
+  }
+  const origin = originOf(referer);
+  if (origin) result['Referer'] = `${origin}/`;
+  return result;
 }
 
 class HttpHopConnection {
@@ -220,7 +292,8 @@ class HttpHopConnection {
     throw new Error('无法初始化 HTTP 会话');
   }
 
-  async send(address: string, options: http.HttpRequestOptions): Promise<HopResponse> {
+  async send(address: string, options: http.HttpRequestOptions, beforeSend?: () => void): Promise<HopResponse> {
+    beforeSend?.();
     const target = parseHttpUrl(address);
     const headers = (options.header ?? {}) as Record<string, string>;
     const userAgent = sourceUserAgentHeader(headers);
@@ -245,12 +318,21 @@ class HttpHopConnection {
     let responseHeaders: Object | undefined;
     let errorCode: number | undefined;
     try {
-      const response = await this.request.request(target.href, options);
+      const response = await this.request.request(target.href, options).catch((error: Error) => {
+        const code = Number((error as NativeHttpError).code ?? 0);
+        if (!options.dnsOverHttps || this.redirect ||
+          !([2300006, 2300007].includes(code) || (get && code === 2300028))) throw error;
+        beforeSend?.();
+        options.dnsOverHttps = undefined;
+        logSourceHttp(`使用系统 DNS 重试 ${targetLabel}`);
+        return this.request.request(target.href, options);
+      });
       const result = this.redirect ?? response;
       responseCode = result.responseCode;
       responseHeaders = result.header;
       return result;
     } catch (error) {
+      beforeSend?.();
       const redirect = this.redirect as http.HttpResponse | undefined;
       if (redirect) {
         responseCode = redirect.responseCode;
@@ -258,18 +340,22 @@ class HttpHopConnection {
         return redirect;
       }
       const nativeError = error as NativeHttpError;
-      errorCode = nativeError.code;
-      if (get && nativeError.code === 2300047 && this.location) {
+      const code = Number(nativeError.code ?? 0);
+      errorCode = code || undefined;
+      if (get && code === 2300047 && this.location) {
         const header: Record<string, string> = { 'location': this.location };
         responseCode = 302;
         responseHeaders = header;
         return { responseCode, header };
       }
-      const message = nativeError.message || `HTTP request failed (${nativeError.code ?? 'unknown'})`;
-      if ([2300006, 2300007, 2300028, 2300052, 2300055, 2300056].includes(nativeError.code ?? 0)) {
-        throw new HttpTransportError(message);
+      const message = `错误码 ${nativeError.code ?? 'unknown'}`;
+      if (code === 2300018) {
+        throw new IncompleteHttpTransferError(`响应传输中断（${target.origin}，${message}）`);
       }
-      throw new Error(message);
+      if ([2300006, 2300007, 2300028, 2300052, 2300055, 2300056].includes(code)) {
+        throw new HttpTransportError(`无法连接 ${target.origin}（${message}）`);
+      }
+      throw new Error(`HTTP 请求失败（${target.origin}，${message}）`);
     } finally {
       const elapsed = Date.now() - started;
       if (responseCode !== undefined) logSourceHttp(`← ${responseCode} ${targetLabel} (${elapsed} ms)`, responseHeaders);
@@ -298,6 +384,19 @@ export class RequestCancellation {
     return () => { this.listeners.delete(listener); };
   }
 
+  wait(delay: number): Promise<void> {
+    return new Promise<void>((resolve: () => void, reject: (error: Error) => void) => {
+      const timer = setTimeout((): void => {
+        unsubscribe();
+        resolve();
+      }, delay);
+      const unsubscribe = this.subscribe((): void => {
+        clearTimeout(timer);
+        reject(new Error('请求已取消'));
+      });
+    });
+  }
+
   cancel(): void {
     if (this.stopped) return;
     this.stopped = true;
@@ -306,13 +405,116 @@ export class RequestCancellation {
   }
 }
 
-export async function requestHttpHop(address: string, options: http.HttpRequestOptions): Promise<HopResponse> {
+export async function requestHttpHop(address: string, options: http.HttpRequestOptions,
+  beforeSend?: () => void, cancellation?: RequestCancellation): Promise<HopResponse> {
+  cancellation?.throwIfCancelled();
   const connection = new HttpHopConnection();
-  try {
-    return await connection.send(address, options);
-  } finally {
+  let destroyed = false;
+  const destroy = (): void => {
+    if (destroyed) return;
+    destroyed = true;
     connection.destroy();
+  };
+  let unsubscribe: (() => void) | undefined;
+  try {
+    if (!cancellation) return await connection.send(address, options, beforeSend);
+    return await new Promise<HopResponse>((resolve: (response: HopResponse) => void, reject: (error: Error) => void) => {
+      unsubscribe = cancellation.subscribe(() => {
+        reject(new Error('请求已取消'));
+        destroy();
+      });
+      connection.send(address, options, () => {
+        cancellation.throwIfCancelled();
+        beforeSend?.();
+      }).then(resolve, reject);
+    });
+  } finally {
+    unsubscribe?.();
+    destroy();
   }
+}
+
+export async function requestCancellableHop(address: string, options: http.HttpRequestOptions,
+  cancellation: RequestCancellation, beforeSend?: () => void, subject: string = '规则源',
+  useDoh: boolean = true): Promise<HopResponse> {
+  cancellation.throwIfCancelled();
+  beforeSend?.();
+  const target = parseHttpUrl(address);
+  const method = options.method === http.RequestMethod.POST ? 'POST' : 'GET';
+  const content = method === 'POST' ? options.extraData as string : undefined;
+  const request = new rcp.Request(target.href, method, options.header as Record<string, string>, content);
+  const maxBytes = options.maxLimit ?? MAX_DOCUMENT_BYTES;
+  const chunks: ArrayBuffer[] = [];
+  let size = 0;
+  let oversized = false;
+  const started = Date.now();
+  const label = `${method} ${target.origin}`;
+  const endpoint = useDoh ? getSourceDohEndpoint() : undefined;
+  const configuration: rcp.Configuration = {
+    transfer: { autoRedirect: false, timeout: { connectMs: options.connectTimeout, transferMs: options.readTimeout } }
+  };
+  if (endpoint) configuration.dns = { dnsOverHttps: { url: endpoint } };
+  let session: rcp.Session;
+  try { session = rcp.createSession({ requestConfiguration: configuration }); }
+  catch (error) { throw error instanceof Error ? error : new Error(`${subject}网络会话创建失败`); }
+  const cancel = (): void => { try { session.cancel(request); } catch (_) {} };
+  configuration.tracing = {
+    httpEventsHandler: {
+      onDataReceive: (data: ArrayBuffer): void => {
+        if (oversized || cancellation.cancelled) return;
+        if (size + data.byteLength > maxBytes) {
+          oversized = true;
+          cancel();
+          return;
+        }
+        size += data.byteLength;
+        chunks.push(data);
+      }
+    }
+  };
+  request.configuration = configuration;
+  const unsubscribe = cancellation.subscribe(cancel);
+  try {
+    logSourceHttp(`→ ${label}`, options.header);
+    const response = await session.fetch(request);
+    cancellation.throwIfCancelled();
+    if (oversized || (response.body?.byteLength ?? 0) > maxBytes) throw new Error(`${subject}响应超出大小限制`);
+    const normalized: Record<string, string> = {};
+    for (const key of Object.keys(response.headers)) {
+      const value = response.headers[key];
+      if (typeof value === 'string') normalized[key] = value;
+      else if (value && value.length > 0) normalized[key] = value[0];
+    }
+    logSourceHttp(`← ${response.statusCode} ${label} (${Date.now() - started} ms)`, normalized);
+    if (size === 0) return { responseCode: response.statusCode, header: normalized, result: response.body ?? new ArrayBuffer(0) };
+    const body = new Uint8Array(size);
+    let offset = 0;
+    for (const chunk of chunks) {
+      body.set(new Uint8Array(chunk), offset);
+      offset += chunk.byteLength;
+    }
+    return { responseCode: response.statusCode, header: normalized, result: body.buffer };
+  } catch (error) {
+    cancellation.throwIfCancelled();
+    if (oversized) throw new Error(`${subject}响应超出大小限制`);
+    const native = error as NativeHttpError;
+    const code = Number(native.code ?? 0);
+    logSourceHttp(`← 失败 ${native.code ?? 'unknown'} ${label} (${Date.now() - started} ms)`);
+    const message = native.message || `${subject}请求失败`;
+    const retryDns = endpoint && ([1007900006, 1007900007].includes(code) || (method === 'GET' && code === 1007900028));
+    if (!retryDns) {
+      if (code === 1007900018) throw new IncompleteHttpTransferError(`${subject}传输中断 ${target.origin}（${message}）`);
+      if ([1007900006, 1007900007, 1007900028, 1007900052, 1007900055, 1007900056].includes(code)) {
+        throw new HttpTransportError(`无法连接${subject}站点 ${target.origin}（${message}）`);
+      }
+      throw new Error(message);
+    }
+  } finally {
+    unsubscribe();
+    session.close();
+  }
+  logSourceHttp(`使用系统 DNS 重试 ${label}`);
+  return requestCancellableHop(address, options, cancellation, beforeSend, subject, false);
 }
 
 export class HttpCookieSession {
@@ -344,18 +546,44 @@ export class HttpCookieSession {
   }
 }
 
+interface CatalogRequest {
+  readonly cancellation?: RequestCancellation;
+  readonly result: Promise<LegadoTextResponse>;
+}
+
+const catalogRequests = new Map<string, CatalogRequest>();
+
 /** Fetches one document and returns its final URL for resolving links. */
 export function fetchText(spec: LegadoRequestSpec, session?: HttpCookieSession,
-  isAllowedOrigin?: (origin: string) => boolean): Promise<LegadoTextResponse> {
-  return session ? session.fetch(spec) : fetchDocument(spec, undefined, isAllowedOrigin);
+  isAllowedOrigin?: (origin: string) => boolean, catalogScope?: string,
+  beforeSend?: () => void, cancellation?: RequestCancellation,
+  maxBytes: number = MAX_DOCUMENT_BYTES): Promise<LegadoTextResponse> {
+  if (session) return session.fetch(spec);
+  if (!catalogScope || spec.method !== 'GET' || spec.body.length > 0) {
+    return fetchDocument(spec, undefined, isAllowedOrigin, beforeSend, cancellation, maxBytes);
+  }
+  const key = JSON.stringify([catalogScope, spec.url, spec.charset ?? '', maxBytes, sourceDohProvider.id,
+    withDefaultHeaders(spec.headers, spec.url)]);
+  const existing = catalogRequests.get(key);
+  if (existing) {
+    if (existing.cancellation === cancellation) return existing.result;
+    return fetchDocument(spec, undefined, isAllowedOrigin, beforeSend, cancellation, maxBytes);
+  }
+  const pending = fetchDocument(spec, undefined, isAllowedOrigin, beforeSend, cancellation, maxBytes)
+    .finally(() => { catalogRequests.delete(key); });
+  catalogRequests.set(key, { cancellation, result: pending });
+  return pending;
 }
 
 async function fetchDocument(spec: LegadoRequestSpec, connection?: HttpHopConnection,
-  isAllowedOrigin?: (origin: string) => boolean): Promise<LegadoTextResponse> {
+  isAllowedOrigin?: (origin: string) => boolean, beforeSend?: () => void,
+  cancellation?: RequestCancellation, maxBytes: number = MAX_DOCUMENT_BYTES): Promise<LegadoTextResponse> {
   let current = parseHttpUrl(spec.url).href;
   let method: http.RequestMethod = spec.method.toUpperCase() === 'POST' ? http.RequestMethod.POST : http.RequestMethod.GET;
   let body = spec.body;
+  let retryIncomplete = spec.method.toUpperCase() === 'GET' && body.length === 0;
   let headers = withDefaultHeaders(spec.headers, spec.url);
+  const useRcp = cancellation !== undefined && canIUse('SystemCapability.Collaboration.RemoteCommunication');
   if (method === http.RequestMethod.POST && !hasHeader(headers, 'content-type')) {
     headers['Content-Type'] = 'application/x-www-form-urlencoded';
   }
@@ -363,17 +591,33 @@ async function fetchDocument(spec: LegadoRequestSpec, connection?: HttpHopConnec
     const options: http.HttpRequestOptions = {
       method,
       header: headers,
-      extraData: body,
       expectDataType: http.HttpDataType.ARRAY_BUFFER,
       usingCache: false,
-      maxLimit: MAX_DOCUMENT_BYTES,
+      maxLimit: maxBytes,
       connectTimeout: 10000,
       readTimeout: 30000
     };
-    const response = connection ? await connection.send(current, options) : await requestHttpHop(current, options);
+    if (body.length > 0) options.extraData = body;
+    let response: HopResponse;
+    try {
+      if (connection) response = await connection.send(current, options);
+      else if (useRcp && cancellation && (method === http.RequestMethod.POST || body.length === 0)) {
+        response = await requestCancellableHop(current, options, cancellation, beforeSend);
+      } else response = await requestHttpHop(current, options, beforeSend, cancellation);
+    } catch (error) {
+      if (!retryIncomplete || !(error instanceof IncompleteHttpTransferError)) {
+        throw error instanceof Error ? error : new Error(String(error));
+      }
+      retryIncomplete = false;
+      hops--;
+      if (cancellation) await cancellation.wait(250);
+      else await new Promise<void>((resolve: () => void) => { setTimeout(resolve, 250); });
+      continue;
+    }
     if (isHttpRedirect(response.responseCode)) {
       if (hops === MAX_DOCUMENT_REDIRECTS) throw new Error('规则源重定向次数过多');
-      current = resolveHttpRedirect(current, httpResponseHeader(response, 'location'), isAllowedOrigin);
+      const next = resolveHttpRedirect(current, httpResponseHeader(response, 'location'), isAllowedOrigin);
+      const changesOrigin = originOf(next) !== originOf(current);
       if (method === http.RequestMethod.POST && response.responseCode !== 307 && response.responseCode !== 308) {
         method = http.RequestMethod.GET;
         const redirectedHeaders: Record<string, string> = {};
@@ -382,11 +626,16 @@ async function fetchDocument(spec: LegadoRequestSpec, connection?: HttpHopConnec
         }
         headers = redirectedHeaders;
       }
+      if (changesOrigin) {
+        if (method !== http.RequestMethod.GET) throw new Error('规则源重定向无法跨站转发请求内容');
+        headers = headersForOtherOrigin(headers, current);
+      }
+      current = next;
       if (method === http.RequestMethod.GET) body = '';
       continue;
     }
     if (response.responseCode < 200 || response.responseCode >= 300) {
-      throw new Error(`规则源请求失败：HTTP ${response.responseCode}（${current}）`);
+      throw new HttpResponseError(originOf(current), response);
     }
     const declared = /(?:^|;)\s*charset\s*=\s*(?:"([^"]+)"|'([^']+)'|([^;\s]+))/i.exec(
       httpResponseHeader(response, 'content-type'));

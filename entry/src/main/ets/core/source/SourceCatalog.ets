@@ -1,3 +1,5 @@
+import type { StoredLegadoSource } from './LegadoRuleStore';
+
 export type SourceKind = 'native' | 'legado';
 
 export interface SourceCatalogEntry {
@@ -15,6 +17,7 @@ export interface SourceCatalogEntry {
 export interface SourceCatalog {
   list(enabledOnly?: boolean): Promise<SourceCatalogEntry[]>;
   register(entry: SourceCatalogEntry): Promise<void>;
+  installImportedLegado?(entry: SourceCatalogEntry, rule: StoredLegadoSource): Promise<void>;
   setEnabled(sourceId: string, enabled: boolean): Promise<void>;
   setSourcesEnabled(sourceIds: string[], enabled: boolean): Promise<void>;
   updateIconUrl?(sourceId: string, iconUrl: string): Promise<void>;
@@ -22,6 +25,11 @@ export interface SourceCatalog {
 
 export class InMemorySourceCatalog implements SourceCatalog {
   private entries: SourceCatalogEntry[] = [];
+  private readonly onRuleChanged?: (sourceId: string) => void;
+
+  constructor(onRuleChanged?: (sourceId: string) => void) {
+    this.onRuleChanged = onRuleChanged;
+  }
 
   removeImportedLegado(sourceId: string, removeRule: (sourceId: string) => boolean): boolean {
     const index: number = this.entries.findIndex((entry: SourceCatalogEntry): boolean =>
@@ -39,6 +47,10 @@ export class InMemorySourceCatalog implements SourceCatalog {
     return true;
   }
 
+  find(sourceId: string): SourceCatalogEntry | undefined {
+    return this.entries.find((entry: SourceCatalogEntry): boolean => entry.sourceId === sourceId);
+  }
+
   async list(enabledOnly: boolean = false): Promise<SourceCatalogEntry[]> {
     return (enabledOnly ? this.entries.filter((item: SourceCatalogEntry): boolean => item.enabled) : this.entries).slice();
   }
@@ -53,6 +65,7 @@ export class InMemorySourceCatalog implements SourceCatalog {
       };
     }
     else this.entries.push(entry);
+    this.onRuleChanged?.(entry.sourceId);
   }
 
   async setEnabled(sourceId: string, enabled: boolean): Promise<void> {
@@ -72,6 +85,7 @@ export class InMemorySourceCatalog implements SourceCatalog {
       capabilities: item.capabilities,
       iconUrl: item.iconUrl
     } : item);
+    for (const sourceId of selected) this.onRuleChanged?.(sourceId);
   }
 
   async updateIconUrl(sourceId: string, iconUrl: string): Promise<void> {

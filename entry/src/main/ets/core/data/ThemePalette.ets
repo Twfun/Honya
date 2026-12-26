@@ -28,8 +28,10 @@ export interface AppThemeOption {
   readonly darkCard: string;
 }
 
+export const DEFAULT_LIGHT_MORE_BG: string = '#F5F5F7';
+
 export const APP_THEME_OPTIONS: AppThemeOption[] = [
-  { id: 'default', label: '默认', lightPrimary: '#6750A4', darkPrimary: '#D0BCFF', lightContainer: '#EADDFF', darkContainer: '#4F378B', lightBg: '#FFFBFE', lightCard: '#F3EDF7', lightNav: '#EEF2F8', lightDivider: '#E6E0E9', darkBg: '#141218', darkCard: '#1D1B20' },
+  { id: 'default', label: '默认', lightPrimary: '#654DA1', darkPrimary: '#D0BCFF', lightContainer: '#E7DAFB', darkContainer: '#4F378B', lightBg: '#FFFBFE', lightCard: '#F2ECF6', lightNav: '#F6F1F8', lightDivider: '#E3DBE7', darkBg: '#141218', darkCard: '#1D1B20' },
   { id: 'monet', label: '莫奈动态', lightPrimary: '#3F5AA9', darkPrimary: '#B8C4FF', lightContainer: '#DDE1FF', darkContainer: '#254190', lightBg: '#FAF9FF', lightCard: '#EEF0FC', lightNav: '#E7EBF9', lightDivider: '#D9DDEF', darkBg: '#121318', darkCard: '#1A1B22' },
   { id: 'catppuccin', label: 'Catppuccin', lightPrimary: '#8839EF', darkPrimary: '#CBA6F7', lightContainer: '#E8D6FF', darkContainer: '#4A2B7A', lightBg: '#E6E9EF', lightCard: '#EFF1F5', lightNav: '#DCE0E8', lightDivider: '#ACB0BE', darkBg: '#1E1E2E', darkCard: '#28283D' },
   { id: 'green_apple', label: '青苹果', lightPrimary: '#188140', darkPrimary: '#7AE096', lightContainer: '#B7F4C4', darkContainer: '#0E5528', lightBg: '#F6FBF2', lightCard: '#F0F5EC', lightNav: '#EAEFE6', lightDivider: '#C9D7C6', darkBg: '#111512', darkCard: '#19201B' },
@@ -62,6 +64,8 @@ export interface ThemeTokens {
   readonly navBg: string;
   readonly textPrimary: string;
   readonly textSecondary: string;
+  readonly errorText: string;
+  readonly successText: string;
   readonly divider: string;
   readonly border: string;
   readonly highlightBg: string;
@@ -125,8 +129,10 @@ export function resolveThemeTokens(
       navBg: option.lightNav,
       textPrimary: '#1D1B20',
       textSecondary: '#49454F',
+      errorText: '#AD241D',
+      successText: '#126735',
       divider: option.lightDivider,
-      border: '#79747E',
+      border: option.id === 'default' ? '#847D89' : '#79747E',
       highlightBg: option.lightContainer
     };
   }
@@ -144,6 +150,8 @@ export function resolveThemeTokens(
     navBg: pureBlack ? '#0A0A0A' : option.darkCard,
     textPrimary: '#E6E0E9',
     textSecondary: '#CAC4D0',
+    errorText: '#FFB4AB',
+    successText: '#81D99F',
     divider: pureBlack ? '#262626' : '#36323D',
     border: '#938F99',
     highlightBg: option.darkContainer
@@ -154,5 +162,5 @@ export function resolveTabletUi(mode: TabletUiMode, width: number, height: numbe
   if (mode === 'always') return true;
   if (mode === 'never') return false;
   if (mode === 'landscape') return width > height;
-  return Math.min(width, height) >= (width > height ? 600 : 700);
+  return width >= 840 || (width >= 600 && height >= 700);
 }

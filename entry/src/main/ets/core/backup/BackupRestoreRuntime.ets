@@ -53,6 +53,12 @@ export interface RestoreOptions {
   readonly onProgress?: (done: number, total: number) => void;
 }
 
+interface RestoreMangaRow {
+  readonly manga: BackupManga;
+  readonly mangaId: string;
+  readonly key: string;
+}
+
 function mangaIdOf(manga: BackupManga): string {
   return `${manga.source}:${manga.url}`;
 }
@@ -64,6 +70,25 @@ function backupViewerFlags(manga: BackupManga): number {
 
 function chapterIdOf(mangaId: string, chapterUrl: string): string {
   return `${mangaId}#${chapterUrl}`;
+}
+
+function backupChapterSourceOrder(chapter: BackupChapter): number | undefined {
+  const value = chapter.sourceOrder === undefined ? -1 : longToSafeNumber(chapter.sourceOrder, -1);
+  return Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
+function omittedZeroChapter(chapters: BackupChapter[]): BackupChapter | undefined {
+  if (chapters.length < 2) return undefined;
+  let omitted: BackupChapter | undefined;
+  for (const chapter of chapters) {
+    if (chapter.sourceOrder === undefined) {
+      if (omitted !== undefined) return undefined;
+      omitted = chapter;
+    } else if ((backupChapterSourceOrder(chapter) ?? 0) === 0) {
+      return undefined;
+    }
+  }
+  return omitted;
 }
 
 function formatKb(bytes: number): string {
@@ -170,6 +195,10 @@ export class BackupRestoreRuntime {
     if (emptyUrlCount > 0) {
       warnings.push(`有 ${emptyUrlCount} 部漫画缺少 url，导入时将跳过`);
     }
+    const missingHistoryCount = await this.countHistoryWithoutChapters(backup, existingIds);
+    if (missingHistoryCount > 0) {
+      warnings.push(`${missingHistoryCount} 条阅读历史缺少对应章节，本次导入将跳过`);
+    }
 
     const compression: string = diagnostics.wasGzip ? 'gzip 压缩' : '未压缩';
     const diagnosticsLine: string = `${compression} · 文件 ${formatKb(diagnostics.fileBytes)} · 解压 ${formatKb(diagnostics.decompressedBytes)} · protobuf ${formatKb(diagnostics.protobufBytes)}`;
@@ -190,15 +219,46 @@ export class BackupRestoreRuntime {
     return preview;
   }
 
+  private async countHistoryWithoutChapters(backup: MihonBackup, existingIds: Map<string, boolean>): Promise<number> {
+    const missingByManga: Map<string, Set<string>> = new Map<string, Set<string>>();
+    for (const manga of backup.manga) {
+      if (manga.url.length === 0 || manga.history.length === 0) continue;
+      const mangaId = mangaIdOf(manga);
+      const missing = missingByManga.get(mangaId) ?? new Set<string>();
+      for (const history of manga.history) missing.add(chapterIdOf(mangaId, history.url));
+      missingByManga.set(mangaId, missing);
+    }
+
+    let count = 0;
+    const checkedLocal: Set<string> = new Set<string>();
+    for (const manga of backup.manga) {
+      if (manga.url.length === 0) continue;
+      const mangaId = mangaIdOf(manga);
+      const missing = missingByManga.get(mangaId);
+      if (missing === undefined || missing.size === 0) continue;
+      for (const chapter of manga.chapters) missing.delete(chapterIdOf(mangaId, chapter.url));
+      if (manga.history.some((history: BackupHistory): boolean => missing.has(chapterIdOf(mangaId, history.url))) &&
+        existingIds.has(mangaId) && !checkedLocal.has(mangaId)) {
+        const local = await this.repository.listChapters(mangaId);
+        for (const chapter of local) missing.delete(chapter.id);
+        checkedLocal.add(mangaId);
+      }
+      for (const history of manga.history) {
+        if (missing.has(chapterIdOf(mangaId, history.url))) count++;
+      }
+    }
+    return count;
+  }
+
   /**
-   * Import the backup in batches, each batch in its own transaction, recording a
-   * per-manga journal entry after each commit. Re-running with the same
-   * `options.sessionId` resumes: manga already journaled as ok are skipped, so a
+   * Import the backup in batches, committing the manga and their journal entries
+   * in one transaction. Re-running with the same
+   * `options.sessionId` resumes: backup rows already journaled as ok are skipped, so a
    * killed import neither duplicates work nor loses committed rows.
    *
    * Design §10.2 step 4 (分批事务写入 / 成功报告 / 失败恢复) and §14 故障恢复
-   * ("写入中杀进程"). Categories are restored once, outside the batches, because
-   * manga→category links need them to already exist.
+   * ("写入中杀进程"). Categories are restored in their own transaction before
+   * the manga batches, because manga→category links need them to already exist.
    */
   async restore(backup: MihonBackup, options?: RestoreOptions): Promise<RestoreReport> {
     const report: RestoreReport = {
@@ -218,85 +278,97 @@ export class BackupRestoreRuntime {
     const session: RestoreSession | undefined = options !== undefined
       ? await this.beginSession(backup, options)
       : undefined;
-    // Manga already committed by a previous, interrupted run.
+    // Backup rows already committed by a previous, interrupted run.
     const alreadyDone: Map<string, boolean> = new Map<string, boolean>();
+    const failedBefore: Set<string> = new Set<string>();
     if (session) {
       const entries: RestoreEntry[] = await this.repository.listRestoreEntries(session.id);
       for (let i: number = 0; i < entries.length; i++) {
         if (entries[i].ok) alreadyDone.set(entries[i].mangaId, true);
+        else failedBefore.add(entries[i].mangaId);
       }
     }
 
     // Categories are restored FIRST (upstream BackupRestorer joins the category
     // job before manga), then manga rows, then the manga→category links.
-    const categoriesById: Map<string, LibraryCategory> = await this.restoreCategories(backup, report);
-    // Kept live across batches: each saved manga is folded back in so a later
-    // batch sees the merge target even though it committed separately.
-    const library: Map<string, MangaSummary> = await this.loadKnownManga();
-    // Sort metadata is loaded once and kept live too, so a re-import / resume
-    // merges with values committed by earlier batches (take the newer value).
-    const sortMetaById: Map<string, MangaSortMeta> = await this.repository.listMangaSortMeta();
+    const categoriesById: Map<string, LibraryCategory> = backup.categories.length === 0
+      ? new Map<string, LibraryCategory>()
+      : await this.repository.runInTransaction((writer: LibraryRepository) => this.restoreCategories(writer, backup, report));
 
-    const pending: BackupManga[] = [];
+    const seenIds = new Set<string>();
+    const duplicateIds = new Set<string>();
+    for (const manga of backup.manga) {
+      const id = mangaIdOf(manga);
+      if (seenIds.has(id)) duplicateIds.add(id);
+      seenIds.add(id);
+    }
+
+    const pending: RestoreMangaRow[] = [];
+    let done: number = 0;
     for (let i: number = 0; i < backup.manga.length; i++) {
       const manga: BackupManga = backup.manga[i];
       if (manga.url.length === 0) {
         report.errors.push(`警告：跳过 url 为空的漫画（来源 ${manga.source}）`);
         continue;
       }
-      if (alreadyDone.has(mangaIdOf(manga))) continue;
-      pending.push(manga);
+      const id = mangaIdOf(manga);
+      const key = duplicateIds.has(id) ? `@backup-row/${i}` : id;
+      if (alreadyDone.has(key)) {
+        done++;
+      } else {
+        pending.push({ manga: manga, mangaId: id, key: key });
+      }
     }
-
-    let done: number = alreadyDone.size;
+    let failed: number = 0;
     const total: number = backup.manga.length;
-    for (let start: number = 0; start < pending.length; start += batchSize) {
-      const batch: BackupManga[] = pending.slice(start, start + batchSize);
+    const deferredIds = new Set<string>();
+    for (let start: number = 0; start < pending.length;) {
+      let end: number = start + 1;
+      if (!failedBefore.has(pending[start].key)) {
+        while (end < pending.length && end - start < batchSize && !failedBefore.has(pending[end].key)) end++;
+      }
+      const batch: RestoreMangaRow[] = pending.slice(start, end)
+        .filter((row: RestoreMangaRow): boolean => !deferredIds.has(row.mangaId));
+      start = end;
+      if (batch.length === 0) continue;
       // Counter snapshot: a rolled-back batch must not leave its counts in the
       // report, otherwise the user sees manga that were never persisted.
       const snapshot: RestoreReport = this.copyReport(report);
       const errorCountBefore: number = report.errors.length;
-      const knownBefore: Map<string, MangaSummary> = this.copyKnownManga(library);
-      const metaBefore: Map<string, MangaSortMeta> = this.copySortMeta(sortMetaById);
       try {
         // One transaction per batch: a failure inside it rolls the whole batch
         // back, so the journal never claims a manga whose rows were undone.
-        await this.repository.runInTransaction<number>(async (): Promise<number> => {
+        await this.repository.runInTransaction<void>(async (writer: LibraryRepository): Promise<void> => {
           for (let i: number = 0; i < batch.length; i++) {
-            const manga: BackupManga = batch[i];
-            const mangaId: string = mangaIdOf(manga);
-            await this.restoreManga(manga, mangaId, report, library);
-            await this.restoreSortMeta(manga, mangaId, sortMetaById, report);
-            await this.restoreCategoryLinks(manga, mangaId, categoriesById, report);
+            const manga: BackupManga = batch[i].manga;
+            const mangaId: string = batch[i].mangaId;
+            const sortMeta = await writer.getStoredMangaSortMeta(mangaId);
+            await this.restoreManga(writer, manga, mangaId, report,
+              backup.explicitChapterSourceOrder === true, backup.historyChaptersOnly === true);
+            await this.restoreSortMeta(writer, manga, mangaId, sortMeta, report);
+            await this.restoreCategoryLinks(writer, manga, mangaId, categoriesById, report);
+            await this.recordEntry(session, batch[i].key, true, '', writer);
           }
-          return batch.length;
+          await this.saveSessionCheckpoint(session, done + batch.length, failed, false, writer);
         });
-        for (let i: number = 0; i < batch.length; i++) {
-          const manga: BackupManga = batch[i];
-          await this.recordEntry(session, mangaIdOf(manga), true, '');
-        }
         done += batch.length;
       } catch (error) {
         const message: string = error instanceof Error ? error.message : String(error);
         this.applyReport(report, snapshot);
         report.errors.length = errorCountBefore;
-        // The DB rolled back, so the in-memory merge view must roll back too —
-        // otherwise a later batch would think the failed manga is on the shelf.
-        this.restoreKnownManga(library, knownBefore);
-        this.restoreSortMetaView(sortMetaById, metaBefore);
         for (let i: number = 0; i < batch.length; i++) {
-          const manga: BackupManga = batch[i];
-          const mangaId: string = mangaIdOf(manga);
+          const mangaId: string = batch[i].mangaId;
+          if (session && duplicateIds.has(mangaId)) deferredIds.add(mangaId);
           report.errors.push(`${mangaId}: ${message}`);
-          await this.recordEntry(session, mangaId, false, message);
+          await this.recordEntry(session, batch[i].key, false, message);
         }
+        failed += batch.length;
+        await this.saveSessionCheckpoint(session, done, failed);
       }
       if (options && options.onProgress) options.onProgress(done, total);
     }
 
-    if (session) {
-      await this.finishSession(session, done, report.errors.length);
-    }
+    await this.saveSessionCheckpoint(session, done, failed, failed === 0);
     return report;
   }
 
@@ -348,25 +420,28 @@ export class BackupRestoreRuntime {
     return session;
   }
 
-  private async recordEntry(session: RestoreSession | undefined, mangaId: string, ok: boolean, message: string): Promise<void> {
+  private async recordEntry(session: RestoreSession | undefined, key: string, ok: boolean, message: string,
+    writer: LibraryRepository = this.repository): Promise<void> {
     if (!session) return;
-    const entry: RestoreEntry = { sessionId: session.id, mangaId: mangaId, ok: ok, message: message };
-    await this.repository.saveRestoreEntry(entry);
+    const entry: RestoreEntry = { sessionId: session.id, mangaId: key, ok: ok, message: message };
+    await writer.saveRestoreEntry(entry);
   }
 
-  private async finishSession(session: RestoreSession, done: number, failed: number): Promise<void> {
-    const finished: RestoreSession = {
+  private async saveSessionCheckpoint(session: RestoreSession | undefined, done: number, failed: number,
+    completed: boolean = false, writer: LibraryRepository = this.repository): Promise<void> {
+    if (!session) return;
+    const checkpoint: RestoreSession = {
       id: session.id,
       fileName: session.fileName,
       stagedPath: session.stagedPath,
       totalManga: session.totalManga,
       doneManga: done,
       failedManga: failed,
-      state: 'completed',
+      state: completed ? 'completed' : 'running',
       createdAt: session.createdAt,
       updatedAt: Date.now()
     };
-    await this.repository.saveRestoreSession(finished);
+    await writer.saveRestoreSession(checkpoint);
   }
 
   /** Mark an interrupted session abandoned and drop its journal rows. */
@@ -387,9 +462,9 @@ export class BackupRestoreRuntime {
    * decimal string because it is a Kotlin Long; it is the key used by
    * BackupManga.categories (which stores orders, not ids).
    */
-  private async restoreCategories(backup: MihonBackup, report: RestoreReport): Promise<Map<string, LibraryCategory>> {
+  private async restoreCategories(writer: LibraryRepository, backup: MihonBackup, report: RestoreReport): Promise<Map<string, LibraryCategory>> {
     const byBackupOrder: Map<string, LibraryCategory> = new Map<string, LibraryCategory>();
-    const existing: LibraryCategory[] = await this.repository.listCategories();
+    const existing: LibraryCategory[] = await writer.listCategories();
     const byName: Map<string, LibraryCategory> = new Map<string, LibraryCategory>();
     const taken: string[] = [];
     let maxSort: number = -1;
@@ -404,16 +479,15 @@ export class BackupRestoreRuntime {
       const source: BackupCategory = sorted[i];
       let local: LibraryCategory | undefined = byName.get(source.name);
       if (local) {
-        // Refresh the backup order linkage, but never change the stable local id
-        // or the user's display order.
+        // Refresh the backup order linkage while preserving local category settings.
         const merged: LibraryCategory = {
           id: local.id,
           name: local.name,
           sortOrder: local.sortOrder,
           backupOrder: source.order,
-          flags: source.flags
+          flags: local.flags
         };
-        await this.repository.saveCategory(merged);
+        await writer.saveCategory(merged);
         local = merged;
         report.categoriesMerged++;
       } else {
@@ -426,7 +500,7 @@ export class BackupRestoreRuntime {
           flags: source.flags
         };
         taken.push(created.id);
-        await this.repository.saveCategory(created);
+        await writer.saveCategory(created);
         local = created;
         byName.set(created.name, created);
         report.categoriesAdded++;
@@ -441,51 +515,18 @@ export class BackupRestoreRuntime {
    * local category ids (union with any local manual categorisation), never
    * deleting local assignments.
    */
-  private async restoreCategoryLinks(manga: BackupManga, mangaId: string,
+  private async restoreCategoryLinks(writer: LibraryRepository, manga: BackupManga, mangaId: string,
     categoriesById: Map<string, LibraryCategory>, report: RestoreReport): Promise<void> {
     if (manga.categories.length === 0) return;
-    const merged: string[] = await this.repository.listMangaCategoryIds(mangaId);
+    const merged: string[] = await writer.listMangaCategoryIds(mangaId);
     for (let i: number = 0; i < manga.categories.length; i++) {
       const category: LibraryCategory | undefined = categoriesById.get(manga.categories[i]);
       if (category && merged.indexOf(category.id) < 0) merged.push(category.id);
     }
     if (merged.length > 0) {
-      await this.repository.setMangaCategories(mangaId, merged);
+      await writer.setMangaCategories(mangaId, merged);
       report.mangaCategorized++;
     }
-  }
-
-  private async loadKnownManga(): Promise<Map<string, MangaSummary>> {
-    const rows: MangaSummary[] = await this.repository.listManga();
-    const known: Map<string, MangaSummary> = new Map<string, MangaSummary>();
-    for (let i: number = 0; i < rows.length; i++) known.set(rows[i].id, rows[i]);
-    return known;
-  }
-
-  private copyKnownManga(source: Map<string, MangaSummary>): Map<string, MangaSummary> {
-    const copy: Map<string, MangaSummary> = new Map<string, MangaSummary>();
-    source.forEach((value: MangaSummary, key: string): void => {
-      copy.set(key, value);
-    });
-    return copy;
-  }
-
-  private restoreKnownManga(target: Map<string, MangaSummary>, snapshot: Map<string, MangaSummary>): void {
-    target.clear();
-    snapshot.forEach((value: MangaSummary, key: string): void => {
-      target.set(key, value);
-    });
-  }
-
-  private copySortMeta(source: Map<string, MangaSortMeta>): Map<string, MangaSortMeta> {
-    const copy: Map<string, MangaSortMeta> = new Map<string, MangaSortMeta>();
-    source.forEach((value: MangaSortMeta, key: string): void => { copy.set(key, value); });
-    return copy;
-  }
-
-  private restoreSortMetaView(target: Map<string, MangaSortMeta>, snapshot: Map<string, MangaSortMeta>): void {
-    target.clear();
-    snapshot.forEach((value: MangaSortMeta, key: string): void => { target.set(key, value); });
   }
 
   /**
@@ -494,18 +535,17 @@ export class BackupRestoreRuntime {
    * `longToSafeNumber`; `mergeSortMeta` keeps the newer/larger value so a
    * re-import of an older backup cannot shrink what we already have.
    */
-  private async restoreSortMeta(manga: BackupManga, mangaId: string,
-    view: Map<string, MangaSortMeta>, report: RestoreReport): Promise<void> {
+  private async restoreSortMeta(writer: LibraryRepository, manga: BackupManga, mangaId: string,
+    current: MangaSortMeta | undefined, report: RestoreReport): Promise<void> {
     const derived: MangaSortMeta = deriveSortMeta(manga);
-    const merged: MangaSortMeta = mergeSortMeta(view.get(mangaId), derived);
-    await this.repository.saveMangaSortMeta(mangaId, merged);
-    view.set(mangaId, merged);
+    const merged: MangaSortMeta = mergeSortMeta(current, derived);
+    await writer.saveMangaSortMeta(mangaId, merged);
     report.sortMetaPopulated++;
   }
 
-  private async restoreManga(manga: BackupManga, mangaId: string, report: RestoreReport,
-    library: Map<string, MangaSummary>): Promise<void> {
-    const current: MangaSummary | undefined = library.get(mangaId);
+  private async restoreManga(writer: LibraryRepository, manga: BackupManga, mangaId: string, report: RestoreReport,
+    explicitChapterSourceOrder: boolean, historyChaptersOnly: boolean): Promise<void> {
+    const current = await writer.getManga(mangaId);
 
     const details = current?.backupDetails;
     const tracks: Map<number, BackupTracking> = new Map<number, BackupTracking>();
@@ -519,6 +559,7 @@ export class BackupRestoreRuntime {
       artist: hasText(details?.artist) ? details?.artist : manga.artist,
       author: hasText(details?.author) ? details?.author : manga.author,
       description: hasText(details?.description) ? details?.description : manga.description,
+      aliases: details?.aliases,
       genre: details && details.genre.length > 0 ? details.genre : manga.genre,
       status: details && details.status !== 0 ? details.status : manga.status
     };
@@ -536,8 +577,7 @@ export class BackupRestoreRuntime {
         favorite: current.favorite || manga.favorite,
         unreadCount: current.unreadCount
       };
-      await this.repository.saveManga(merged);
-      library.set(mangaId, merged);
+      await writer.saveManga(merged);
       report.mangaMerged++;
     } else {
       let coverUri: string | undefined = undefined;
@@ -551,48 +591,55 @@ export class BackupRestoreRuntime {
         favorite: manga.favorite,
         unreadCount: 0
       };
-      await this.repository.saveManga(created);
-      library.set(mangaId, created);
+      await writer.saveManga(created);
       report.mangaAdded++;
     }
 
     if (Number.isInteger(manga.chapterFlags) && manga.chapterFlags > 0 && manga.chapterFlags <= 2147483647) {
-      await this.repository.saveChapterFlagsIfMissing(mangaId, String(manga.chapterFlags));
+      await writer.saveChapterFlagsIfMissing(mangaId, String(manga.chapterFlags));
     }
     const readerMode = readerModeFromViewerFlag(backupViewerFlags(manga) & 7);
-    if (readerMode) await this.repository.saveMangaReaderSettingsIfMissing(mangaId, readerMode);
+    if (readerMode) await writer.saveMangaReaderSettingsIfMissing(mangaId, readerMode);
     if (manga.excludedScanlators.length > 0) {
-      await this.repository.mergeExcludedScanlators(mangaId, manga.excludedScanlators);
+      await writer.mergeExcludedScanlators(mangaId, manga.excludedScanlators);
     }
 
-    const stored: ChapterSummary[] = await this.repository.listChapters(mangaId);
+    const stored: ChapterSummary[] = await writer.listChapters(mangaId);
     const known: Map<string, ChapterSummary> = new Map<string, ChapterSummary>();
     for (let i: number = 0; i < stored.length; i++) known.set(stored[i].id, stored[i]);
     const chaptersByUrl: Map<string, BackupChapter> = new Map<string, BackupChapter>();
     for (let i: number = 0; i < manga.chapters.length; i++) chaptersByUrl.set(manga.chapters[i].url, manga.chapters[i]);
+    const zeroChapter = explicitChapterSourceOrder ? undefined : omittedZeroChapter(manga.chapters);
 
     for (let i: number = 0; i < manga.chapters.length; i++) {
       const chapter: BackupChapter = manga.chapters[i];
       const chapterId: string = chapterIdOf(mangaId, chapter.url);
       const previous: ChapterSummary | undefined = known.get(chapterId);
+      if (previous && historyChaptersOnly) continue;
       const dateFetch = chapter.dateFetch === '0' ? undefined : chapter.dateFetch;
       const dateUpload = chapter.dateUpload === '0' ? undefined : chapter.dateUpload;
       const scanlator = hasText(chapter.scanlator) ? chapter.scanlator : undefined;
+      const sourceOrder = chapter === zeroChapter ? 0 : backupChapterSourceOrder(chapter);
+      const incomingNumber = chapter.chapterNumber;
+      const fallbackNumber = previous?.chapterNumber ?? (incomingNumber === undefined ? 0 : -1);
+      const chapterNumber = incomingNumber !== undefined && Number.isFinite(incomingNumber) ? incomingNumber :
+        (Number.isFinite(fallbackNumber) ? fallbackNumber : -1);
       if (previous) {
         const mergedChapter: ChapterSummary = {
           id: chapterId,
           mangaId: mangaId,
           name: previous.name.length > 0 ? previous.name : chapter.name,
-          chapterNumber: chapter.chapterNumber,
+          chapterNumber,
           read: previous.read || chapter.read,
           bookmark: previous.bookmark === true || chapter.bookmark,
           downloaded: previous.downloaded,
           pageCount: previous.pageCount,
+          sourceOrder: previous.sourceOrder ?? sourceOrder,
           dateFetch: previous.dateFetch && previous.dateFetch !== '0' ? previous.dateFetch : dateFetch,
           dateUpload: previous.dateUpload && previous.dateUpload !== '0' ? previous.dateUpload : dateUpload,
           scanlator: hasText(previous.scanlator) ? previous.scanlator : scanlator
         };
-        await this.repository.saveChapter(mergedChapter);
+        await writer.saveChapter(mergedChapter);
         known.set(chapterId, mergedChapter);
         report.chaptersMergedRead++;
       } else {
@@ -600,38 +647,59 @@ export class BackupRestoreRuntime {
           id: chapterId,
           mangaId: mangaId,
           name: chapter.name,
-          chapterNumber: chapter.chapterNumber,
+          chapterNumber,
           read: chapter.read,
           bookmark: chapter.bookmark,
           downloaded: false,
           pageCount: 0,
+          sourceOrder,
           dateFetch,
           dateUpload,
           scanlator
         };
-        await this.repository.saveChapter(createdChapter);
+        await writer.saveChapter(createdChapter);
         known.set(chapterId, createdChapter);
         report.chaptersAdded++;
       }
     }
 
-    const persisted: ChapterSummary[] = await this.repository.listChapters(mangaId);
-    const available: Map<string, boolean> = new Map<string, boolean>();
-    for (let i: number = 0; i < persisted.length; i++) available.set(persisted[i].id, true);
-    for (let i: number = 0; i < manga.chapters.length; i++) {
-      available.set(chapterIdOf(mangaId, manga.chapters[i].url), true);
+    await this.restoreHistory(writer, manga, mangaId, chaptersByUrl, known, report, historyChaptersOnly);
+    if (!historyChaptersOnly) {
+      for (const chapter of manga.chapters) {
+        const pageIndex = longToSafeNumber(chapter.lastPageRead, -1);
+        if (Number.isSafeInteger(pageIndex) && pageIndex > 0) {
+          await writer.saveChapterBackupPageIfMissing(mangaId, chapterIdOf(mangaId, chapter.url), pageIndex);
+        }
+      }
     }
-
-    await this.restoreHistory(manga, mangaId, chaptersByUrl, available, report);
   }
 
-  private async restoreHistory(manga: BackupManga, mangaId: string, chaptersByUrl: Map<string, BackupChapter>, available: Map<string, boolean>, report: RestoreReport): Promise<void> {
-    if (manga.history.length === 0) return;
-    let latest: ReaderProgress | undefined;
+  private async restoreHistory(writer: LibraryRepository, manga: BackupManga, mangaId: string,
+    chaptersByUrl: Map<string, BackupChapter>, known: Map<string, ChapterSummary>, report: RestoreReport,
+    historyChaptersOnly: boolean): Promise<void> {
+    const checkpoint = historyChaptersOnly ? undefined :
+      manga.chapters.find((chapter: BackupChapter): boolean => chapter.resumeUpdatedAt !== undefined && chapter.url.length > 0);
+    let resume: ReaderProgress | undefined;
+    if (checkpoint) {
+      const chapterId = chapterIdOf(mangaId, checkpoint.url);
+      const pageIndex = longToSafeNumber(checkpoint.lastPageRead, -1);
+      const ratio = checkpoint.resumeScrollRatio ?? 0;
+      if (known.has(chapterId) && Number.isSafeInteger(pageIndex) && pageIndex >= 0) {
+        resume = { mangaId, chapterId, pageIndex, scrollRatio: ratio > 0 && ratio <= 1 ? ratio : 0,
+          updatedAt: Math.max(0, longToSafeNumber(checkpoint.resumeUpdatedAt ?? '0')) };
+      }
+    }
+    if (manga.history.length === 0 && !resume) return;
+    const existingProgress = await writer.getProgress(mangaId);
+    let latest: ReaderProgress | undefined = resume;
+    let missingChapterCount = 0;
     for (let i: number = 0; i < manga.history.length; i++) {
       const history: BackupHistory = manga.history[i];
       const chapterId: string = chapterIdOf(mangaId, history.url);
-      if (!available.has(chapterId)) continue;
+      if (!known.has(chapterId)) {
+        missingChapterCount++;
+        continue;
+      }
 
       const backupLastRead: number = longToSafeNumber(history.lastRead);
       if (backupLastRead <= 0 || !Number.isFinite(backupLastRead)) {
@@ -640,31 +708,42 @@ export class BackupRestoreRuntime {
         continue;
       }
 
-      let pageIndex: number = 0;
       const sourceChapter: BackupChapter | undefined = chaptersByUrl.get(history.url);
-      if (sourceChapter) pageIndex = longToSafeNumber(sourceChapter.lastPageRead);
-      if (!Number.isFinite(pageIndex) || pageIndex < 0) pageIndex = 0;
-
-      const local = await this.repository.getChapterHistoryPosition(mangaId, chapterId);
+      const backupPage = sourceChapter ? longToSafeNumber(sourceChapter.lastPageRead, -1) : -1;
+      const hasBackupPage = Number.isSafeInteger(backupPage) && backupPage >= 0;
+      const local = await writer.getChapterHistoryPosition(mangaId, chapterId);
+      let pageIndex = hasBackupPage ? backupPage : local?.pageIndex ?? await writer.getChapterBackupPage(mangaId, chapterId);
+      if (!hasBackupPage || historyChaptersOnly) {
+        if (existingProgress?.chapterId === chapterId && existingProgress.updatedAt >= (local?.readAt ?? 0)) {
+          pageIndex = existingProgress.pageIndex;
+        } else if (local) {
+          pageIndex = local.pageIndex;
+        }
+      }
       let readAt = backupLastRead;
       if (local && local.readAt >= backupLastRead) {
         readAt = local.readAt;
         pageIndex = local.pageIndex;
+        if (resume && readAt > (latest?.updatedAt ?? 0)) {
+          latest = { mangaId, chapterId, pageIndex, scrollRatio: 0, updatedAt: readAt };
+        }
       } else {
-        await this.repository.recordHistory(mangaId, chapterId, pageIndex, backupLastRead);
+        await writer.recordHistory(mangaId, chapterId, pageIndex, backupLastRead);
       }
-      if (latest === undefined || readAt >= latest.updatedAt) {
+      if (!resume && hasBackupPage && (!historyChaptersOnly || existingProgress === undefined) &&
+        (latest === undefined || readAt >= latest.updatedAt)) {
         latest = { mangaId, chapterId, pageIndex, scrollRatio: 0, updatedAt: readAt };
       }
     }
+    if (missingChapterCount > 0) {
+      report.errors.push(`警告：${manga.title} 有 ${missingChapterCount} 条阅读历史缺少对应章节，已跳过`);
+    }
     if (latest === undefined) return;
-    const existingProgress = await this.repository.getProgress(mangaId);
-    if (existingProgress && (existingProgress.updatedAt > latest.updatedAt ||
-      (existingProgress.updatedAt === latest.updatedAt && existingProgress.chapterId === latest.chapterId))) {
+    if (existingProgress && existingProgress.updatedAt >= latest.updatedAt) {
       report.progressConflicts++;
       return;
     }
-    await this.repository.saveProgress(latest);
+    await writer.saveProgress(latest);
     report.progressRestored++;
   }
 }

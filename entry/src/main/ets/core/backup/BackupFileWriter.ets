@@ -11,14 +11,16 @@
  */
 
 import picker from '@ohos.file.picker';
+import fileUri from '@ohos.file.fileuri';
 import { Context } from '@kit.AbilityKit';
 import { safeFileWrite } from '../platform/PlatformIo';
-import { encodeBackup } from './BackupEncoder';
+import { encodeBackupFile } from './BackupTasks';
 import {
   BackupCreateOptions, BackupCreateRuntime, CreateResult, CreateStats, DEFAULT_BACKUP_CREATE_OPTIONS
 } from './BackupCreateRuntime';
 import { LibraryRepository } from '../library/LibraryRepository';
 import { libraryRuntime } from '../data/LibraryRuntime';
+import { ArkDataLibraryRepository } from '../data/MihonDatabase';
 import { sourceRuntime } from '../source/SourceRuntime';
 import { SourceCatalogEntry } from '../source/SourceCatalog';
 
@@ -50,8 +52,11 @@ export class BackupFileWriterRuntime {
     createOptions: BackupCreateOptions = DEFAULT_BACKUP_CREATE_OPTIONS): Promise<BackupExportResult | undefined> {
     if (!this.context) throw new Error('文件选择器尚未配置 UIAbilityContext');
     await libraryRuntime.waitUntilReady();
-    const repository: LibraryRepository = libraryRuntime.getRepository();
-    const runtime: BackupCreateRuntime = new BackupCreateRuntime(repository,
+    const repository = libraryRuntime.getRepository();
+    if (!(repository instanceof ArkDataLibraryRepository)) {
+      throw new Error('书架数据库暂不可用，请重启 Honya 后重试。');
+    }
+    const build = (snapshot: LibraryRepository): Promise<CreateResult> => new BackupCreateRuntime(snapshot,
       async (sourceId: string): Promise<string> => {
         try {
           const entry: SourceCatalogEntry | undefined = await sourceRuntime.findCatalogEntry(sourceId);
@@ -59,9 +64,9 @@ export class BackupFileWriterRuntime {
         } catch (_) {
           return '';
         }
-      });
-    const created: CreateResult = await runtime.build(createOptions);
-    const bytes: Uint8Array = encodeBackup(created.backup, true);
+      }).build(createOptions);
+    const created: CreateResult = await repository.runInReadSnapshot(build);
+    const buffer = await encodeBackupFile(created.backup);
 
     const fileName: string = defaultFileName(new Date());
     const viewPicker: picker.DocumentViewPicker = new picker.DocumentViewPicker(this.context);
@@ -69,6 +74,9 @@ export class BackupFileWriterRuntime {
       newFileNames: [fileName],
       fileSuffixChoices: ['Mihon 备份|.tachibk']
     };
+    if (canIUse('SystemCapability.FileManagement.UserFileService.FolderSelection')) {
+      options.autoCreateEmptyFile = false;
+    }
     let uris: string[];
     try {
       onChoosing?.();
@@ -80,19 +88,18 @@ export class BackupFileWriterRuntime {
 
     onWriting?.();
     const uri: string = uris[0];
-    const buffer: ArrayBuffer = new ArrayBuffer(bytes.length);
-    const view: Uint8Array = new Uint8Array(buffer);
-    for (let i: number = 0; i < bytes.length; i++) view[i] = bytes[i];
     try {
       // fs.open accepts a document URI (API 9+); the picker grants write access.
-      await safeFileWrite(uri, buffer);
+      await safeFileWrite(uri, buffer, true, true);
     } catch (error) {
       throw new Error(`备份文件写入失败：${error instanceof Error ? error.message : String(error)}`);
     }
+    let savedFileName = '';
+    try { savedFileName = new fileUri.FileUri(uri).name; } catch (_) {}
     const result: BackupExportResult = {
       uri: uri,
-      fileName: fileName,
-      bytes: bytes.length,
+      fileName: savedFileName,
+      bytes: buffer.byteLength,
       stats: created.stats,
       warnings: created.warnings
     };

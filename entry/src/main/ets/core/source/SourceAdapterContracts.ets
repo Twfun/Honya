@@ -1,4 +1,5 @@
 import { PageDescriptor } from '../domain/Models';
+import type { RequestCancellation } from './rules/LegadoHttp';
 
 export type SourceCapability = 'search' | 'details' | 'chapters' | 'pages' | 'explore' | 'searchPagination';
 
@@ -18,6 +19,7 @@ export interface SourceMangaDetails {
   readonly author?: string;
   readonly artist?: string;
   readonly description?: string;
+  readonly aliases?: string[];
   readonly coverUri?: string;
   readonly detailUrl?: string;
   readonly status?: string;
@@ -47,12 +49,13 @@ export interface SourceExploreCategory {
 export interface SourceAdapter {
   readonly sourceId: string;
   readonly capabilities: SourceCapability[];
-  search(query: string, page: number): Promise<SourceMangaPage>;
+  search(query: string, page: number, cancellation?: RequestCancellation): Promise<SourceMangaPage>;
+  resolveDetailsUrl?(remoteId: string): string;
   getDetails(remoteId: string): Promise<SourceMangaDetails>;
   getChapters(remoteId: string): Promise<SourceChapter[]>;
-  getPages(remoteId: string, chapterRemoteId: string): Promise<PageDescriptor[]>;
+  getPages(remoteId: string, chapterRemoteId: string, cancellation?: RequestCancellation): Promise<PageDescriptor[]>;
   listExploreCategories(): Promise<SourceExploreCategory[]>;
-  getExplore(categoryId: string, page: number): Promise<SourceMangaPage>;
+  getExplore(categoryId: string, page: number, cancellation?: RequestCancellation): Promise<SourceMangaPage>;
 }
 
 export function adapterSupports(adapter: SourceAdapter, capability: SourceCapability): boolean {

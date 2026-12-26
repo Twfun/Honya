@@ -16,6 +16,14 @@
       { "name": "ohos.permission.DETECT_GESTURE" }
     ],
     "pages": "$profile:main_pages",
+    "extensionAbilities": [
+      {
+        "name": "AutomaticBackupAbility",
+        "srcEntry": "./ets/entryability/AutomaticBackupAbility.ets",
+        "type": "workScheduler",
+        "exported": false
+      }
+    ],
     "abilities": [
       {
         "name": "EntryAbility",

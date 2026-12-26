@@ -1,8 +1,10 @@
 import { LegadoComicSource } from '../extension/LegadoRuleContracts';
 import { SourceCatalog, SourceCatalogEntry } from './SourceCatalog';
 import { LegadoRuleStore, StoredLegadoSource } from './LegadoRuleStore';
+import type { ExportedKazumiRule } from './LegadoSourceExporter';
 import { generateMihonSourceId } from './MihonSourceIdentity';
-import { compileKazumiComicToLegado, validateKazumiComicRule } from './KazumiRuleCompiler';
+import { assertRuleFormatSupported, compileKazumiComicToLegado, deriveKazumiSiteSourceId, kazumiSiteKey,
+  validateKazumiComicRule } from './KazumiRuleCompiler';
 import { parseHttpUrl } from './rules/LegadoHttp';
 
 export interface LegadoImportResult {
@@ -44,7 +46,7 @@ export class LegadoSourceImporter {
         try {
           const rule = validateKazumiComicRule(item);
           const compiled = compileKazumiComicToLegado(rule);
-          const sourceId = generateMihonSourceId(`repo-rule:${rule.id}`, rule.lang || 'all', 1);
+          const sourceId = await this.localKazumiSourceId(rule.id, rule.lang, rule.baseURL);
           const record: StoredLegadoSource = {
             sourceId,
             name: rule.name,
@@ -57,8 +59,7 @@ export class LegadoSourceImporter {
             versionCode: rule.versionCode,
             schemaType: 'kazumi-comic-v1'
           };
-          await this.store.save(record);
-          await this.catalog.register({
+          await this.saveImportedRule(record, {
             sourceId,
             extensionId: `legado-${sourceId}`,
             name: rule.name,
@@ -83,34 +84,99 @@ export class LegadoSourceImporter {
       }
       const source: LegadoComicSource = item as LegadoComicSource;
       const url: string = (source.bookSourceUrl ?? '').trim();
+      let origin: string;
       let host: string;
       try {
         if (!/^https?:\/\/[^/?#]/i.test(url) || /[\\\x00-\x20\x7f]/.test(url)) throw new Error('URL');
-        host = parseHttpUrl(url).host;
+        const address = parseHttpUrl(url);
+        host = address.host;
+        origin = address.origin;
       } catch (_) {
         errors.push(`第 ${index + 1} 条：bookSourceUrl 必须是有效且不含凭据的 HTTP(S) 地址`);
         continue;
       }
       const name: string = (source.bookSourceName ?? '').trim() || host;
-      const sourceId: string = generateMihonSourceId(url, 'legado', 1);
       const usesScript: boolean = detectScript(source);
-      if (usesScript) scriptOnly++;
-      const record: StoredLegadoSource = {
-        sourceId,
-        name,
-        baseUrl: url,
-        rulesJson: JSON.stringify(source),
-        usesScript,
-        updatedAt: Date.now(),
-        schemaType: 'legado-v3'
-      };
-      await this.store.save(record);
-      await this.catalog.register(catalogEntry(sourceId, name, usesScript, source));
-      names.push(name);
-      imported++;
+      try {
+        const metadata = readExportedKazumiRule((item as Record<string, Object>)['honyaKazumi']);
+        const lang = (source.bookSourceGroup ?? '').trim() || '未标注';
+        if (metadata) assertRuleFormatSupported(origin, source.contentFormat, source.imageFormat);
+        const sourceId = metadata ? await this.localKazumiSourceId(metadata.id, lang, origin, metadata.legacy) :
+          generateMihonSourceId(url, 'legado', 1);
+        const record: StoredLegadoSource = {
+          sourceId,
+          name,
+          baseUrl: url,
+          rulesJson: JSON.stringify(source),
+          usesScript,
+          updatedAt: Date.now(),
+          remoteRuleId: metadata?.id,
+          version: metadata?.version,
+          versionCode: metadata?.versionCode,
+          schemaType: metadata ? 'kazumi-comic-v1' : 'legado-v3'
+        };
+        await this.saveImportedRule(record, catalogEntry(sourceId, name, usesScript, source, metadata?.version));
+        if (usesScript) scriptOnly++;
+        names.push(name);
+        imported++;
+      } catch (error) {
+        errors.push(`第 ${index + 1} 条：${error instanceof Error ? error.message : String(error)}`);
+      }
     }
     return { imported, scriptOnly, errors, names };
   }
+
+  private async localKazumiSourceId(ruleId: string, lang: string, baseUrl: string, useLegacy: boolean = true): Promise<string> {
+    const site = kazumiSiteKey(ruleId, lang, baseUrl);
+    const entries = new Map<string, SourceCatalogEntry>();
+    const reserved = new Set<string>();
+    for (const entry of await this.catalog.list()) {
+      entries.set(entry.sourceId, entry);
+      reserved.add(entry.sourceId);
+    }
+    let sameSite: string | undefined;
+    for (const record of await this.store.list()) {
+      reserved.add(record.sourceId);
+      const entry = entries.get(record.sourceId);
+      if (record.schemaType !== 'kazumi-comic-v1' || record.remoteRuleId !== ruleId || !entry ||
+        kazumiSiteKey(ruleId, entry.lang, record.baseUrl) !== site) continue;
+      if (record.repoUrl) throw new Error('该图源由规则仓库管理，请在规则仓库更新');
+      sameSite = record.sourceId;
+    }
+    if (sameSite) return sameSite;
+    const legacy = generateMihonSourceId(`repo-rule:${ruleId}`, lang, 1);
+    return useLegacy && !reserved.has(legacy) ? legacy : deriveKazumiSiteSourceId(site, reserved);
+  }
+
+  private async saveImportedRule(record: StoredLegadoSource, entry: SourceCatalogEntry): Promise<void> {
+    if (this.catalog.installImportedLegado) {
+      await this.catalog.installImportedLegado(entry, record);
+      return;
+    }
+    const existingRule = (await this.store.list()).find((row: StoredLegadoSource): boolean =>
+      row.sourceId === record.sourceId);
+    const existingEntry = (await this.catalog.list()).find((row: SourceCatalogEntry): boolean =>
+      row.sourceId === entry.sourceId);
+    if (existingRule?.repoUrl || (existingEntry && existingEntry.extensionId !== entry.extensionId)) {
+      throw new Error('该图源由规则仓库或扩展管理，请在原入口更新');
+    }
+    await this.store.save(record);
+    await this.catalog.register(entry);
+  }
+}
+
+function readExportedKazumiRule(value: Object | undefined): ExportedKazumiRule | undefined {
+  if (value === undefined) return undefined;
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('导出的图源标识无效');
+  const data = value as Record<string, Object | undefined>;
+  const id = data['id'];
+  const version = data['version'];
+  const versionCode = data['versionCode'];
+  if (typeof id !== 'string' || !/^[a-zA-Z0-9._-]{1,80}$/.test(id) || typeof version !== 'string' ||
+    typeof versionCode !== 'number' || !Number.isSafeInteger(versionCode) || versionCode < 0) {
+    throw new Error('导出的图源标识或版本无效');
+  }
+  return { id, version, versionCode, legacy: data['legacy'] === true };
 }
 
 function invalidSource(item: Object): string {
@@ -157,7 +223,8 @@ function catalogCapabilities(usesScript: boolean, source: LegadoComicSource): st
   return capabilities;
 }
 
-function catalogEntry(sourceId: string, name: string, usesScript: boolean, source: LegadoComicSource): SourceCatalogEntry {
+function catalogEntry(sourceId: string, name: string, usesScript: boolean, source: LegadoComicSource,
+  version: string = 'legado'): SourceCatalogEntry {
   const group: string = (source.bookSourceGroup ?? '').trim();
   return {
     sourceId,
@@ -165,7 +232,7 @@ function catalogEntry(sourceId: string, name: string, usesScript: boolean, sourc
     name,
     lang: group.length > 0 ? group : '未标注',
     kind: 'legado',
-    version: 'legado',
+    version,
     enabled: source.enabled !== false,
     capabilities: catalogCapabilities(usesScript, source)
   };

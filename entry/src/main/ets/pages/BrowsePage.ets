@@ -1,15 +1,16 @@
+import { emitter } from '@kit.BasicServicesKit';
 import { SearchKeyboardAvoidance } from './components/SearchKeyboardAvoidance';
 import { TAB_MOTION_MS, pageMotion, searchMotion, tabContentOffset } from './components/PageMotion';
-import { showPageAlert } from './components/PageDialogs';
+import { askPageDialog, showPageAlert } from './components/PageDialogs';
 import i18n from '@ohos.i18n';
 import pasteboard from '@ohos.pasteboard';
-import { sourcePreferences } from '../core/data/SourcePreferences';
+import { MANGADEX_REPORTING_NOTICE, sourcePreferences } from '../core/data/SourcePreferences';
 import { readableThemeAccent } from '../core/data/ThemePalette';
 import { backDispatcher } from '../core/navigation/BackDispatcher';
 import { sourceRuntime } from '../core/source/SourceRuntime';
 import { SourceCatalogEntry } from '../core/source/SourceCatalog';
 import { sourceAdapterRegistry } from '../core/source/SourceAdapterRegistry';
-import { RuleRepositoryView } from './components/RuleRepositoryView';
+import { RULE_REPOSITORY_CHANGED, RuleRepositoryView } from './components/RuleRepositoryView';
 import { SourceBrowsePage } from './SourceBrowsePage';
 import { GlobalSearchPage } from './GlobalSearchPage';
 import { libraryRuntime } from '../core/data/LibraryRuntime';
@@ -17,8 +18,8 @@ import { MangaSummary } from '../core/domain/Models';
 import { isManwaCoverUri } from '../core/source/ManwaPageFormat';
 import { ManwaCoverImage } from './components/ManwaCoverImage';
 import { SourceLogo } from './components/SourceLogo';
-import { ruleRepositoryRuntime } from '../core/source/RuleRepositoryRuntime';
-import { RepoRuleDisplayItem, resolveRuleContentWarning } from '../core/source/RuleRepositoryModels';
+import { matchesRepoRuleQuery, ruleRepositoryRuntime } from '../core/source/RuleRepositoryRuntime';
+import { RemoteRuleMeta, RepoRuleDisplayItem, resolveRuleContentWarning } from '../core/source/RuleRepositoryModels';
 
 interface BrowseSourceRow {
   readonly item: SourceCatalogEntry;
@@ -39,6 +40,8 @@ interface MigrationSourceRow {
 export struct BrowsePage {
   @Prop bottomSpacing: number = 0;
   @Prop tabletLayout: boolean = false;
+  @StorageProp('appThemeOnPrimary') private themeOnPrimary: string = '#FFFFFF';
+  @StorageProp('appThemeError') private themeError: string = '#AD241D';
   @StorageProp('appThemeBg') private themeBg: string = '#FFFBFE';
   @StorageProp('appThemeCardBg') private themeCardBg: string = '#F3EDF7';
   @StorageProp('appThemePrimary') private themePrimary: string = '#6750A4';
@@ -52,12 +55,16 @@ export struct BrowsePage {
   @Link readerTitle: string;
   @Link sourceOpen: boolean;
   @Link globalOpen: boolean;
+  @StorageProp('appKeyboardVisible') private keyboardVisible: boolean = false;
   onOpenManga: (item: MangaSummary) => void = (_item: MangaSummary): void => {};
+  onSwipeBoundary: (direction: number) => void = (_direction: number): void => {};
   @State private pinnedSources: string[] = [];
   @State private pinsReady: boolean = false;
   @State private savingPin: boolean = false;
   @State private pinError: string = '';
   @State private query: string = '';
+  @State private repositorySearch: string = '';
+  private repoMetadata: Map<string, RemoteRuleMeta> = new Map<string, RemoteRuleMeta>();
   private readonly searchKeyboard: SearchKeyboardAvoidance = new SearchKeyboardAvoidance();
   @State private entries: SourceCatalogEntry[] = [];
   @State private lastUsedSource: string = '';
@@ -69,6 +76,7 @@ export struct BrowsePage {
   @State private filterInstalledByContentWarning: boolean = false;
   @State private sourceContentWarnings: Map<string, string> = new Map<string, string>();
   @State private browseTab: number = 0;
+  @State private visitedBrowseTabs: number[] = [0];
   @State private outgoingBrowseTab: number = -1;
   @State private browseTabProgress: number = 1;
   private browseTransitionRequest: number = 0;
@@ -84,9 +92,18 @@ export struct BrowsePage {
   @State private statusOpen: boolean = false;
   @State private selectedSource: SourceCatalogEntry = { sourceId: '', extensionId: '', name: '', lang: '', kind: 'native', version: '', enabled: false, capabilities: [] };
 
-  aboutToDisappear(): void { backDispatcher.remove('browse'); }
+  private refreshRequest: number = 0;
+  private readonly onRepositoryChanged = (): void => { this.refresh(); };
+
+  aboutToDisappear(): void {
+    this.sourceOpenRequest++;
+    this.refreshRequest++;
+    emitter.off<number>(RULE_REPOSITORY_CHANGED, this.onRepositoryChanged);
+    backDispatcher.remove('browse');
+  }
 
   aboutToAppear(): void {
+    emitter.on<number>(RULE_REPOSITORY_CHANGED, this.onRepositoryChanged);
     backDispatcher.register('browse', (): boolean => {
       if (this.globalOpen) { this.globalOpen = false; return true; }
       if (this.sourceOpen) { this.sourceOpen = false; return true; }
@@ -95,10 +112,7 @@ export struct BrowsePage {
       if (this.migrationSourceId) { this.migrationSourceId = ''; return true; }
       return false;
     });
-    sourceRuntime.waitUntilReady().then(() => this.refresh()).catch(() => {
-      this.loadingSources = false;
-      this.sourceError = '读取书源失败';
-    });
+    this.refresh();
     this.refreshPins();
     sourcePreferences.getMigrationSort().then((value: string) => {
       this.sortMigrationByCount = value.startsWith('count:');
@@ -135,6 +149,7 @@ export struct BrowsePage {
 
   private chooseBrowseTab(index: number): void {
     if (this.browseTab === index) return;
+    if (!this.visitedBrowseTabs.includes(index)) this.visitedBrowseTabs = [...this.visitedBrowseTabs, index];
     const request = ++this.browseTransitionRequest;
     this.outgoingBrowseTab = this.browseTab;
     this.browseTabProgress = 0;
@@ -196,7 +211,9 @@ export struct BrowsePage {
         .setData(pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, sourceId));
       this.getUIContext().getPromptAction().showToast({ message: '已复制书源 ID' });
     } catch (_) {
-      this.getUIContext().getPromptAction().showToast({ message: '无法复制书源 ID' });
+      try {
+        this.getUIContext().getPromptAction().showToast({ message: '无法复制书源 ID' });
+      } catch (_) {}
     }
   }
 
@@ -206,22 +223,33 @@ export struct BrowsePage {
   }
 
   private async refresh(): Promise<void> {
+    const request = ++this.refreshRequest;
     try {
+      await sourceRuntime.waitUntilReady();
+      if (request !== this.refreshRequest) return;
       const catalog = sourceRuntime.getCatalog();
       const loaded = await catalog.list();
       const iconBySource = new Map<string, string>();
       const warningsBySource = new Map<string, string>();
+      const metadata = new Map<string, RemoteRuleMeta>();
       try {
         const repoItems: RepoRuleDisplayItem[] = await ruleRepositoryRuntime.listAvailableRules();
         for (const repoItem of repoItems) {
           if (repoItem.meta.iconUrl) iconBySource.set(repoItem.sourceId, repoItem.meta.iconUrl);
           warningsBySource.set(repoItem.sourceId, resolveRuleContentWarning(repoItem.meta));
+          metadata.set(repoItem.sourceId, repoItem.meta);
         }
       } catch (_) {}
+      let allowed = this.allowedContentWarnings;
+      let filterInstalled = this.filterInstalledByContentWarning;
       try {
-        this.allowedContentWarnings = await sourcePreferences.getAllowedContentWarnings();
-        this.filterInstalledByContentWarning = await sourcePreferences.applyContentWarningsToInstalled();
+        allowed = await sourcePreferences.getAllowedContentWarnings();
+        filterInstalled = await sourcePreferences.applyContentWarningsToInstalled();
       } catch (_) {}
+      if (request !== this.refreshRequest) return;
+      this.repoMetadata = metadata;
+      this.allowedContentWarnings = allowed;
+      this.filterInstalledByContentWarning = filterInstalled;
       const enriched: SourceCatalogEntry[] = [];
       for (const item of loaded) {
         const repoIcon = iconBySource.get(item.sourceId);
@@ -245,9 +273,9 @@ export struct BrowsePage {
       this.entries = enriched;
       this.sourceError = '';
     } catch (_) {
-      this.sourceError = '读取书源失败';
+      if (request === this.refreshRequest) this.sourceError = '读取书源失败';
     } finally {
-      this.loadingSources = false;
+      if (request === this.refreshRequest) this.loadingSources = false;
     }
   }
 
@@ -261,7 +289,8 @@ export struct BrowsePage {
       (!this.filterInstalledByContentWarning ||
         !this.sourceContentWarnings.has(item.sourceId) ||
         this.allowedContentWarnings.includes(this.sourceContentWarnings.get(item.sourceId) ?? 'safe')) &&
-      (!value || item.name.toLowerCase().includes(value) || item.lang.toLowerCase().includes(value)));
+      (!value || item.name.toLowerCase().includes(value) || item.lang.toLowerCase().includes(value) ||
+        this.matchesRepositorySource(item.sourceId, value)));
     items.sort((a: SourceCatalogEntry, b: SourceCatalogEntry): number =>
       a.name.toLowerCase().localeCompare(b.name.toLowerCase()));
     const rows: BrowseSourceRow[] = [];
@@ -296,6 +325,11 @@ export struct BrowsePage {
     return rows;
   }
 
+  private matchesRepositorySource(sourceId: string, query: string): boolean {
+    const meta = this.repoMetadata.get(sourceId);
+    return meta !== undefined && matchesRepoRuleQuery(meta, query);
+  }
+
   private languageHeading(lang: string): string {
     if (!lang) return '其他语言';
     try {
@@ -305,8 +339,31 @@ export struct BrowsePage {
     }
   }
 
-  private openSource(item: SourceCatalogEntry): void {
+  private sourceOpenRequest: number = 0;
+
+  private async openSource(item: SourceCatalogEntry): Promise<void> {
     if (this.manageDisabled || !item.enabled || !sourceAdapterRegistry.canResolve(item)) return;
+    const request = ++this.sourceOpenRequest;
+    if (!sourcePreferences.allowsMangaDexReporting()) {
+      try {
+        const rule = await sourceAdapterRegistry.getRuleStore().get(item.sourceId);
+        if (request !== this.sourceOpenRequest) return;
+        if (rule?.contentFormat === 'mangadex-at-home') {
+          const result = await askPageDialog(this.getUIContext(), {
+            title: 'MangaDex CDN 加载报告',
+            message: MANGADEX_REPORTING_NOTICE,
+            buttons: [{ text: '不同意', color: this.themeSubtext }, { text: '同意并使用', color: this.themePrimary }]
+          }).catch(() => undefined);
+          if (result?.index !== 1 || request !== this.sourceOpenRequest) return;
+          await sourcePreferences.setMangaDexReporting(true);
+          if (!sourcePreferences.allowsMangaDexReporting()) return;
+        }
+      } catch (_) {
+        this.sourceError = '读取图源或保存授权失败，请重试';
+        return;
+      }
+    }
+    if (request !== this.sourceOpenRequest) return;
     this.selectedSource = item;
     this.sourceOpen = true;
     this.lastUsedSource = item.sourceId;
@@ -326,7 +383,7 @@ export struct BrowsePage {
     }
     const fresh = this.entries.find((item: SourceCatalogEntry): boolean => item.sourceId === sourceId) ?? matched;
     this.manageDisabled = false;
-    this.openSource(fresh);
+    await this.openSource(fresh);
   }
 
   private async togglePin(sourceId: string): Promise<void> {
@@ -401,7 +458,7 @@ export struct BrowsePage {
                         .width(40).height(56).objectFit(ImageFit.Cover).borderRadius(4)
                     } else {
                       Text(item.title.substring(0, 1) || '?').width(40).height(56).textAlign(TextAlign.Center)
-                        .fontColor('#6B7280').backgroundColor('#E5E7EB').borderRadius(4).accessibilityLevel('no')
+                        .fontColor(this.themeSubtext).backgroundColor(this.themeCardBg).borderRadius(4).accessibilityLevel('no')
                     }
                   }
                   .width(48).height(56).accessibilityText('查看作品详情')
@@ -424,11 +481,11 @@ export struct BrowsePage {
       } else if (this.migrationLoading) {
         LoadingProgress().width(32).height(32).margin({ top: 24 })
       } else if (this.migrationError.length > 0) {
-        Text(this.migrationError).fontSize(14).fontColor('#B3261E')
+        Text(this.migrationError).fontSize(14).fontColor(this.themeError)
         Button('重试').fontSize(13).onClick(() => this.loadMigrationFavorites())
       } else if (this.migrationSources().length === 0) {
         Scroll() {
-          Text('没有可迁移的收藏').fontSize(15).fontColor('#6B7280').margin({ top: 24 })
+          Text('没有可迁移的收藏').fontSize(15).fontColor(this.themeSubtext).margin({ top: 24 })
         }.width('100%').layoutWeight(1).align(Alignment.Top)
           .contentEndOffset(this.bottomSpacing)
           .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
@@ -436,17 +493,17 @@ export struct BrowsePage {
         Row({ space: 8 }) {
           Text('选择要迁移的书源').fontSize(14).fontWeight(FontWeight.Medium).layoutWeight(1)
           Button(this.sortMigrationByCount ? '按收藏数量' : '按名称')
-            .fontSize(13).backgroundColor(Color.Transparent).fontColor('#49454F')
+            .fontSize(13).backgroundColor(Color.Transparent).fontColor(this.themeSubtext)
             .enabled(!this.migrationSortBusy)
             .onClick(() => this.saveMigrationSort(!this.sortMigrationByCount, this.reverseMigrationSort))
           Button(this.reverseMigrationSort ? '↓' : '↑')
-            .fontSize(20).width(48).height(48).padding(0).backgroundColor(Color.Transparent).fontColor('#49454F')
+            .fontSize(20).width(48).height(48).padding(0).backgroundColor(Color.Transparent).fontColor(this.themeSubtext)
             .accessibilityText(this.reverseMigrationSort ? '降序' : '升序').enabled(!this.migrationSortBusy)
             .onClick(() => this.saveMigrationSort(this.sortMigrationByCount, !this.reverseMigrationSort))
         }
         .width('100%').padding({ left: 16, right: 8 })
         if (this.migrationSortError) {
-          Text(this.migrationSortError).fontSize(13).fontColor('#B3261E')
+          Text(this.migrationSortError).fontSize(13).fontColor(this.themeError)
         }
         List() {
           ForEach(this.migrationSources(), (item: MigrationSourceRow) => {
@@ -457,16 +514,16 @@ export struct BrowsePage {
                   Text(item.label).fontSize(15).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
                   Row({ space: 8 }) {
                     if (item.language) {
-                      Text(this.languageHeading(item.language)).fontSize(13).fontColor('#6B7280').maxLines(1)
+                      Text(this.languageHeading(item.language)).fontSize(13).fontColor(this.themeSubtext).maxLines(1)
                     }
                     if (item.missing) {
-                      Text('未安装').fontSize(13).fontColor('#B3261E')
+                      Text('未安装').fontSize(13).fontColor(this.themeError)
                     }
                   }
                 }
                 .alignItems(HorizontalAlign.Start).layoutWeight(1)
-                Text(String(item.count)).fontSize(12).fontColor('#49454F')
-                  .padding({ left: 8, right: 8, top: 2, bottom: 2 }).backgroundColor('#E8E3EC').borderRadius(12)
+                Text(String(item.count)).fontSize(12).fontColor(this.themeSubtext)
+                  .padding({ left: 8, right: 8, top: 2, bottom: 2 }).backgroundColor(this.themeCardBg).borderRadius(12)
               }
               .width('100%').constraintSize({ minHeight: 56 })
               .padding({ left: 16, right: 16, top: 8, bottom: 8 })
@@ -508,8 +565,8 @@ export struct BrowsePage {
         .onSubmit(() => this.getUIContext().getFocusController().clearFocus())
         .onChange((value: string) => this.query = value)
 
-      if (this.pinError.length > 0) Text(this.pinError).fontSize(13).fontColor('#B3261E')
-      if (this.sourceError.length > 0) Text(this.sourceError).fontSize(13).fontColor('#B3261E')
+      if (this.pinError.length > 0) Text(this.pinError).fontSize(13).fontColor(this.themeError)
+      if (this.sourceError.length > 0) Text(this.sourceError).fontSize(13).fontColor(this.themeError)
 
       if (this.loadingSources) {
         LoadingProgress().width(32).height(32).margin({ top: 24 }).alignSelf(ItemAlign.Center)
@@ -518,15 +575,19 @@ export struct BrowsePage {
           Column({ space: 10 }) {
             Text(this.query.trim().length > 0 ? '没有匹配的图源' :
               this.manageDisabled ? '没有已禁用的图源' : '尚未安装可用的图源规则').fontSize(17).fontColor(this.themeText)
-            if (this.query.trim().length === 0 && !this.manageDisabled) {
-              Text('切换到「规则仓库」订阅仓库并一键安装漫画图源，或导入本地图源规则。')
-                .fontSize(13)
-                .fontColor(this.themeSubtext)
-                .textAlign(TextAlign.Center)
-              Button('前往规则仓库')
+            if (!this.manageDisabled) {
+              if (this.query.trim().length === 0) {
+                Text('切换到「规则仓库」订阅仓库并一键安装漫画图源，或导入本地图源规则。')
+                  .fontSize(13).fontColor(this.themeSubtext).textAlign(TextAlign.Center)
+              }
+              Button(this.query.trim().length > 0 ? '在规则仓库搜索' : '前往规则仓库')
                 .fontSize(13).height(36).padding({ left: 16, right: 16 })
-                .backgroundColor(this.themePrimary).fontColor('#FFFFFF').borderRadius(18)
-                .onClick(() => this.chooseBrowseTab(1))
+                .backgroundColor(this.themePrimary).fontColor(this.themeOnPrimary).borderRadius(18)
+                .onClick(() => {
+                  this.getUIContext().getFocusController().clearFocus();
+                  this.repositorySearch = this.query.trim();
+                  this.chooseBrowseTab(1);
+                })
             }
           }
           .width('100%')
@@ -643,7 +704,7 @@ export struct BrowsePage {
       .height(this.tabletLayout ? 44 : 48)
       Divider().color(this.themeDivider)
       Stack() {
-        ForEach(this.outgoingBrowseTab < 0 ? [this.browseTab] : [this.outgoingBrowseTab, this.browseTab], (index: number) => {
+        ForEach(this.visitedBrowseTabs, (index: number) => {
           Column() {
             if (index === 0) {
               this.sourceDirectory()
@@ -653,7 +714,7 @@ export struct BrowsePage {
                 embedded: true,
                 bottomSpacing: this.bottomSpacing,
                 backHandlerKey: 'extensionDetails',
-                onSourcesChanged: (): void => { this.refresh(); },
+                directorySearch: this.repositorySearch,
                 onOpenSource: (sourceId: string): void => { this.openSourceById(sourceId); }
               })
             } else {
@@ -663,6 +724,7 @@ export struct BrowsePage {
           .width('100%').height('100%').backgroundColor(this.themeBg)
           .zIndex(this.browseTab === index ? 1 : 0)
           .translate({ x: tabContentOffset(index, this.outgoingBrowseTab, this.browseTab, this.browseTabProgress) })
+          .visibility(index === this.browseTab || index === this.outgoingBrowseTab ? Visibility.Visible : Visibility.Hidden)
           .hitTestBehavior(this.browseTab === index ? HitTestMode.Default : HitTestMode.BLOCK_DESCENDANTS)
           .accessibilityLevel(this.browseTab === index ? 'auto' : 'no-hide-descendants')
         }, (index: number) => String(index))
@@ -670,6 +732,15 @@ export struct BrowsePage {
       .width('100%')
       .layoutWeight(1)
       .clip(true)
+      .gesture(PanGesture({ fingers: 1, direction: PanDirection.Horizontal })
+        .onActionEnd((event: GestureEvent) => {
+          if (this.sourceOpen || this.globalOpen || this.keyboardVisible || this.manageDisabled || this.migrationSourceId ||
+            Math.abs(event.offsetX) < 48 || Math.abs(event.offsetX) <= Math.abs(event.offsetY)) return;
+          const direction = event.offsetX < 0 ? 1 : -1;
+          const target = this.browseTab + direction;
+          if (target >= 0 && target <= 2) this.chooseBrowseTab(target);
+          else this.onSwipeBoundary(direction);
+        }))
     }
     .width('100%').height('100%').backgroundColor(this.themeBg)
     .enabled(!this.globalOpen && !this.sourceOpen)

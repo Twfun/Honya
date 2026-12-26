@@ -7,6 +7,7 @@ const LABELS: string[] = ['黑', '白', '黑白'];
 
 @Component
 export struct ReaderFlashOptions {
+  @StorageProp('appThemeError') private themeError: string = '#AD241D';
   @StorageProp('appThemeCardBg') private themeCardBg: string = '#F3EDF7';
   @StorageProp('appThemePrimary') private themePrimary: string = '#6750A4';
   @StorageProp('appThemeHighlight') private themeHighlight: string = '#E8DEF8';
@@ -201,7 +202,7 @@ export struct ReaderFlashOptions {
       }
       if (this.message) {
         Row({ space: 12 }) {
-          Text(this.message).fontSize(13).fontColor('#B3261E').layoutWeight(1)
+          Text(this.message).fontSize(13).fontColor(this.themeError).layoutWeight(1)
           if (!this.ready) {
             Button('重试').onClick(() => { this.loadSettings(); })
           }

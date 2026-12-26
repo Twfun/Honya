@@ -1,15 +1,16 @@
 import { Context } from '@kit.AbilityKit';
 import preferences from '@ohos.data.preferences';
+import { PreferenceStore } from '../platform/PreferenceStore';
 
 const WIFI_ONLY_PRELOAD: string = 'pref_reader_load_ahead_only_over_wifi';
 
 export async function readWifiOnlyPreload(context: Context): Promise<boolean> {
-  const store = await preferences.getPreferences(context, { name: 'readerDisplay' });
+  const store = await PreferenceStore.open(context, 'readerDisplay');
   return await store.get(WIFI_ONLY_PRELOAD, true) === true;
 }
 
 export async function saveWifiOnlyPreload(context: Context, enabled: boolean): Promise<void> {
-  const store = await preferences.getPreferences(context, { name: 'readerDisplay' });
+  const store = await PreferenceStore.open(context, 'readerDisplay');
   await store.put(WIFI_ONLY_PRELOAD, enabled);
   await store.flush();
 }
@@ -26,7 +27,7 @@ export interface ReaderFlashSettings {
 export const DEFAULT_READER_FLASH: ReaderFlashSettings = { enabled: false, duration: 100, interval: 1, mode: 'BLACK' };
 
 export async function readReaderFlashSettings(context: Context): Promise<ReaderFlashSettings> {
-  const store = await preferences.getPreferences(context, { name: 'readerDisplay' });
+  const store = await PreferenceStore.open(context, 'readerDisplay');
   const duration = await store.get('pref_reader_flash_duration', DEFAULT_READER_FLASH.duration);
   const interval = await store.get('pref_reader_flash_interval', DEFAULT_READER_FLASH.interval);
   const mode = await store.get('pref_reader_flash_mode', DEFAULT_READER_FLASH.mode);
@@ -40,7 +41,7 @@ export async function readReaderFlashSettings(context: Context): Promise<ReaderF
 
 export async function saveReaderFlashSettings(context: Context, current: ReaderFlashSettings,
   next: ReaderFlashSettings): Promise<void> {
-  const store = await preferences.getPreferences(context, { name: 'readerDisplay' });
+  const store = await PreferenceStore.open(context, 'readerDisplay');
   if (current.enabled !== next.enabled) await store.put('pref_reader_flash', next.enabled);
   if (current.duration !== next.duration) await store.put('pref_reader_flash_duration', next.duration);
   if (current.interval !== next.interval) await store.put('pref_reader_flash_interval', next.interval);
@@ -64,7 +65,7 @@ let pendingReaderColorFilter: Promise<void> = Promise.resolve();
 
 export async function readReaderColorFilter(context: Context): Promise<ReaderColorFilterSettings> {
   await pendingReaderColorFilter;
-  const store = await preferences.getPreferences(context, { name: 'readerDisplay' });
+  const store = await PreferenceStore.open(context, 'readerDisplay');
   const color = await store.get('color_filter_value', 0);
   const mode = await store.get('color_filter_mode', 0);
   return {
@@ -78,7 +79,7 @@ export async function readReaderColorFilter(context: Context): Promise<ReaderCol
 
 export function saveReaderColorFilter(context: Context, value: ReaderColorFilterSettings): Promise<void> {
   const save = pendingReaderColorFilter.then(async (): Promise<void> => {
-    const store = await preferences.getPreferences(context, { name: 'readerDisplay' });
+    const store = await PreferenceStore.open(context, 'readerDisplay');
     await store.put('pref_color_filter_key', value.enabled);
     await store.put('color_filter_value', value.color);
     await store.put('color_filter_mode', value.mode);
@@ -93,12 +94,12 @@ export function saveReaderColorFilter(context: Context, value: ReaderColorFilter
 const SHOW_PAGE_NUMBER: string = 'pref_show_page_number_key';
 
 export async function readShowPageNumber(context: Context): Promise<boolean> {
-  const store = await preferences.getPreferences(context, { name: 'readerDisplay' });
+  const store = await PreferenceStore.open(context, 'readerDisplay');
   return await store.get(SHOW_PAGE_NUMBER, true) === true;
 }
 
 export async function saveShowPageNumber(context: Context, enabled: boolean): Promise<void> {
-  const store = await preferences.getPreferences(context, { name: 'readerDisplay' });
+  const store = await PreferenceStore.open(context, 'readerDisplay');
   await store.put(SHOW_PAGE_NUMBER, enabled);
   await store.flush();
 }
@@ -110,7 +111,7 @@ export interface ReaderVerticalNavigatorSettings {
 }
 
 export async function readReaderVerticalNavigator(context: Context): Promise<ReaderVerticalNavigatorSettings> {
-  const store = await preferences.getPreferences(context, { name: 'readerDisplay' });
+  const store = await PreferenceStore.open(context, 'readerDisplay');
   const modes = await store.get('pref_vertical_navigator', '');
   const height = await store.get('pref_vertical_navigator_height', 65);
   return {
@@ -121,7 +122,7 @@ export async function readReaderVerticalNavigator(context: Context): Promise<Rea
 }
 
 export async function saveReaderVerticalNavigator(context: Context, settings: ReaderVerticalNavigatorSettings): Promise<void> {
-  const store = await preferences.getPreferences(context, { name: 'readerDisplay' });
+  const store = await PreferenceStore.open(context, 'readerDisplay');
   await store.put('pref_vertical_navigator', settings.modes.join(','));
   await store.put('pref_vertical_navigator_on_left', settings.onLeft);
   await store.put('pref_vertical_navigator_height', settings.height);
@@ -129,34 +130,34 @@ export async function saveReaderVerticalNavigator(context: Context, settings: Re
 }
 
 export async function readReaderFullscreen(context: Context): Promise<boolean> {
-  const store = await preferences.getPreferences(context, { name: 'readerDisplay' });
+  const store = await PreferenceStore.open(context, 'readerDisplay');
   return await store.get('fullscreen', true) === true;
 }
 
 export async function saveReaderFullscreen(context: Context, enabled: boolean): Promise<void> {
-  const store = await preferences.getPreferences(context, { name: 'readerDisplay' });
+  const store = await PreferenceStore.open(context, 'readerDisplay');
   await store.put('fullscreen', enabled);
   await store.flush();
 }
 
 export async function readDrawUnderCutout(context: Context): Promise<boolean> {
-  const store = await preferences.getPreferences(context, { name: 'readerDisplay' });
+  const store = await PreferenceStore.open(context, 'readerDisplay');
   return await store.get('cutout_short', true) === true;
 }
 
 export async function saveDrawUnderCutout(context: Context, enabled: boolean): Promise<void> {
-  const store = await preferences.getPreferences(context, { name: 'readerDisplay' });
+  const store = await PreferenceStore.open(context, 'readerDisplay');
   await store.put('cutout_short', enabled);
   await store.flush();
 }
 
 export async function readReaderLongTap(context: Context): Promise<boolean> {
-  const store = await preferences.getPreferences(context, { name: 'readerDisplay' });
+  const store = await PreferenceStore.open(context, 'readerDisplay');
   return await store.get('reader_long_tap', true) === true;
 }
 
 export async function saveReaderLongTap(context: Context, enabled: boolean): Promise<void> {
-  const store = await preferences.getPreferences(context, { name: 'readerDisplay' });
+  const store = await PreferenceStore.open(context, 'readerDisplay');
   await store.put('reader_long_tap', enabled);
   await store.flush();
 }
@@ -164,12 +165,12 @@ export async function saveReaderLongTap(context: Context, enabled: boolean): Pro
 const KEEP_SCREEN_ON: string = 'pref_keep_screen_on_key';
 
 export async function readKeepScreenOn(context: Context): Promise<boolean> {
-  const store = await preferences.getPreferences(context, { name: 'readerDisplay' });
+  const store = await PreferenceStore.open(context, 'readerDisplay');
   return await store.get(KEEP_SCREEN_ON, false) === true;
 }
 
 export async function saveKeepScreenOn(context: Context, enabled: boolean): Promise<void> {
-  const store = await preferences.getPreferences(context, { name: 'readerDisplay' });
+  const store = await PreferenceStore.open(context, 'readerDisplay');
   await store.put(KEEP_SCREEN_ON, enabled);
   await store.flush();
 }
@@ -177,12 +178,12 @@ export async function saveKeepScreenOn(context: Context, enabled: boolean): Prom
 const SHOW_READING_MODE: string = 'pref_show_reading_mode';
 
 export async function readShowReadingMode(context: Context): Promise<boolean> {
-  const store = await preferences.getPreferences(context, { name: 'readerDisplay' });
+  const store = await PreferenceStore.open(context, 'readerDisplay');
   return await store.get(SHOW_READING_MODE, true) === true;
 }
 
 export async function saveShowReadingMode(context: Context, enabled: boolean): Promise<void> {
-  const store = await preferences.getPreferences(context, { name: 'readerDisplay' });
+  const store = await PreferenceStore.open(context, 'readerDisplay');
   await store.put(SHOW_READING_MODE, enabled);
   await store.flush();
 }
@@ -190,13 +191,13 @@ export async function saveShowReadingMode(context: Context, enabled: boolean): P
 const READER_THEME: string = 'pref_reader_theme_key';
 
 export async function readReaderTheme(context: Context): Promise<number> {
-  const store = await preferences.getPreferences(context, { name: 'readerDisplay' });
+  const store = await PreferenceStore.open(context, 'readerDisplay');
   const value = await store.get(READER_THEME, 1);
   return value === 0 || value === 2 || value === 3 ? value : 1;
 }
 
 export async function saveReaderTheme(context: Context, theme: number): Promise<void> {
-  const store = await preferences.getPreferences(context, { name: 'readerDisplay' });
+  const store = await PreferenceStore.open(context, 'readerDisplay');
   await store.put(READER_THEME, theme);
   await store.flush();
 }
@@ -206,14 +207,14 @@ export const READER_ORIENTATION_LABELS: string[] = ['跟随全局设置', '自�
   '锁定竖屏', '锁定横屏', '反向竖屏'];
 
 export async function readReaderOrientation(context: Context, mangaId?: string): Promise<number> {
-  const store = await preferences.getPreferences(context, { name: 'readerDisplay' });
+  const store = await PreferenceStore.open(context, 'readerDisplay');
   const value = await store.get(mangaId === undefined ? DEFAULT_ORIENTATION : `orientation:${mangaId}`,
     mangaId === undefined ? 8 : 0);
   return typeof value === 'number' ? value : 0;
 }
 
 export async function saveReaderOrientation(context: Context, orientation: number, mangaId?: string): Promise<void> {
-  const store = await preferences.getPreferences(context, { name: 'readerDisplay' });
+  const store = await PreferenceStore.open(context, 'readerDisplay');
   const key = mangaId === undefined ? DEFAULT_ORIENTATION : `orientation:${mangaId}`;
   if (orientation === 0 && mangaId !== undefined) await store.delete(key);
   else await store.put(key, orientation);
@@ -221,7 +222,7 @@ export async function saveReaderOrientation(context: Context, orientation: numbe
 }
 
 export async function resetMangaReaderOrientations(context: Context): Promise<void> {
-  const store = await preferences.getPreferences(context, { name: 'readerDisplay' });
+  const store = await PreferenceStore.open(context, 'readerDisplay');
   const keys = Object.keys(await store.getAll()).filter((key: string): boolean => key.startsWith('orientation:'));
   if (keys.length === 0) return;
   for (const key of keys) await store.delete(key);
@@ -229,12 +230,12 @@ export async function resetMangaReaderOrientations(context: Context): Promise<vo
 }
 
 export async function readReaderCrop(context: Context, continuous: boolean): Promise<boolean> {
-  const store = await preferences.getPreferences(context, { name: 'readerDisplay' });
+  const store = await PreferenceStore.open(context, 'readerDisplay');
   return await store.get(continuous ? 'crop_borders_webtoon' : 'crop_borders', false) === true;
 }
 
 export async function saveReaderCrop(context: Context, continuous: boolean, enabled: boolean): Promise<void> {
-  const store = await preferences.getPreferences(context, { name: 'readerDisplay' });
+  const store = await PreferenceStore.open(context, 'readerDisplay');
   await store.put(continuous ? 'crop_borders_webtoon' : 'crop_borders', enabled);
   await store.flush();
 }
@@ -250,7 +251,7 @@ export type ReaderChapterSkipKind = 'read' | 'filtered' | 'duplicates';
 export const DEFAULT_READER_CHAPTER_SKIPS: ReaderChapterSkipSettings = { read: false, filtered: true, duplicates: false };
 
 export async function readReaderChapterSkips(context: Context): Promise<ReaderChapterSkipSettings> {
-  const store = await preferences.getPreferences(context, { name: 'readerDisplay' });
+  const store = await PreferenceStore.open(context, 'readerDisplay');
   return {
     read: await store.get('skip_read', DEFAULT_READER_CHAPTER_SKIPS.read) === true,
     filtered: await store.get('skip_filtered', DEFAULT_READER_CHAPTER_SKIPS.filtered) === true,
@@ -259,7 +260,7 @@ export async function readReaderChapterSkips(context: Context): Promise<ReaderCh
 }
 
 export async function saveReaderChapterSkip(context: Context, kind: ReaderChapterSkipKind, enabled: boolean): Promise<void> {
-  const store = await preferences.getPreferences(context, { name: 'readerDisplay' });
+  const store = await PreferenceStore.open(context, 'readerDisplay');
   await store.put(kind === 'read' ? 'skip_read' : kind === 'filtered' ? 'skip_filtered' : 'skip_dupe', enabled);
   await store.flush();
 }
@@ -270,7 +271,7 @@ export interface ReaderBrightness {
 }
 
 export async function readReaderBrightness(context: Context): Promise<ReaderBrightness> {
-  const store = await preferences.getPreferences(context, { name: 'readerDisplay' });
+  const store = await PreferenceStore.open(context, 'readerDisplay');
   const value = await store.get('custom_brightness_value', 0);
   return {
     enabled: await store.get('pref_custom_brightness_key', false) === true,
@@ -279,42 +280,42 @@ export async function readReaderBrightness(context: Context): Promise<ReaderBrig
 }
 
 export async function saveReaderBrightness(context: Context, enabled: boolean, value: number): Promise<void> {
-  const store = await preferences.getPreferences(context, { name: 'readerDisplay' });
+  const store = await PreferenceStore.open(context, 'readerDisplay');
   await store.put('pref_custom_brightness_key', enabled);
   await store.put('custom_brightness_value', value);
   await store.flush();
 }
 
 export async function readWebtoonSidePadding(context: Context): Promise<number> {
-  const store = await preferences.getPreferences(context, { name: 'readerDisplay' });
+  const store = await PreferenceStore.open(context, 'readerDisplay');
   const value = await store.get('webtoon_side_padding', 0);
   return typeof value === 'number' && Number.isFinite(value) ? Math.max(0, Math.min(25, Math.round(value))) : 0;
 }
 
 export async function saveWebtoonSidePadding(context: Context, value: number): Promise<void> {
-  const store = await preferences.getPreferences(context, { name: 'readerDisplay' });
+  const store = await PreferenceStore.open(context, 'readerDisplay');
   await store.put('webtoon_side_padding', Math.max(0, Math.min(25, Math.round(value))));
   await store.flush();
 }
 
 export async function readChapterTransition(context: Context): Promise<boolean> {
-  const store = await preferences.getPreferences(context, { name: 'readerDisplay' });
+  const store = await PreferenceStore.open(context, 'readerDisplay');
   return await store.get('always_show_chapter_transition', true) === true;
 }
 
 export async function saveChapterTransition(context: Context, enabled: boolean): Promise<void> {
-  const store = await preferences.getPreferences(context, { name: 'readerDisplay' });
+  const store = await PreferenceStore.open(context, 'readerDisplay');
   await store.put('always_show_chapter_transition', enabled);
   await store.flush();
 }
 
 export async function readPageTransitions(context: Context): Promise<boolean> {
-  const store = await preferences.getPreferences(context, { name: 'readerDisplay' });
+  const store = await PreferenceStore.open(context, 'readerDisplay');
   return await store.get('pref_enable_transitions_key', true) === true;
 }
 
 export async function savePageTransitions(context: Context, enabled: boolean): Promise<void> {
-  const store = await preferences.getPreferences(context, { name: 'readerDisplay' });
+  const store = await PreferenceStore.open(context, 'readerDisplay');
   await store.put('pref_enable_transitions_key', enabled);
   await store.flush();
 }
@@ -355,7 +356,7 @@ export const DEFAULT_READER_VIEWER_SETTINGS: ReaderViewerSettings = {
 };
 
 export async function readReaderViewerSettings(context: Context): Promise<ReaderViewerSettings> {
-  const store = await preferences.getPreferences(context, { name: 'readerDisplay' });
+  const store = await PreferenceStore.open(context, 'readerDisplay');
   const clampIndex = (val: preferences.ValueType, max: number): number =>
     typeof val === 'number' && Number.isInteger(val) && val >= 0 && val < max ? val : 0;
   return {
@@ -375,18 +376,18 @@ export async function readReaderViewerSettings(context: Context): Promise<Reader
 }
 
 export async function saveReaderViewerSetting(context: Context, key: string, value: number | boolean): Promise<void> {
-  const store = await preferences.getPreferences(context, { name: 'readerDisplay' });
+  const store = await PreferenceStore.open(context, 'readerDisplay');
   await store.put(key, value);
   await store.flush();
 }
 
 export async function readReaderCinemaHud(context: Context): Promise<boolean> {
-  const store = await preferences.getPreferences(context, { name: 'readerDisplay' });
+  const store = await PreferenceStore.open(context, 'readerDisplay');
   return await store.get('reader_cinema_hud', false) === true;
 }
 
 export async function saveReaderCinemaHud(context: Context, enabled: boolean): Promise<void> {
-  const store = await preferences.getPreferences(context, { name: 'readerDisplay' });
+  const store = await PreferenceStore.open(context, 'readerDisplay');
   await store.put('reader_cinema_hud', enabled);
   await store.flush();
 }

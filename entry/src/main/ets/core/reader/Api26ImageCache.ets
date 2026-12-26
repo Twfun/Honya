@@ -1,35 +1,29 @@
-import { JCOMIC_PAGE, JComicPageTarget, resolveJComicPage } from '../source/rules/JComicPublic';
-import { ROUMANWU_MARKER, isRoumanwuImageOrigin, roumanwuBlockCount } from '../source/rules/RoumanwuPublic';
-import { restoreBoyloveImage, restoreRoumanwuImage } from '../source/rules/RoumanwuPageFormat';
-import { BOYLOVE_MEDIA, BOYLOVE_STRIPS, boyloveImageStripCount } from '../source/rules/BoylovePublic';
-import { PANDA_ORIGIN, PANDA_PAGE_PREFIX, readPandaArchiveImage } from '../source/rules/PandaChaikaPublic';
-import { FAVCOMIC_MARKER, FAVCOMIC_MEDIA, decodeFavComicImage, isFavComicPageUri } from '../source/rules/FavComicPublic';
-import { MANGABZ_MEDIA, MANGABZ_PAGE, mangabzPageReferer, resolveMangabzPage } from '../source/rules/MangabzPublic';
-import { restoreToonLookImage } from '../source/rules/ToonLookPageFormat';
-import { JUNMEITU_ORIGIN, JUNMEITU_PAGE, resolveJunmeituPage } from '../source/rules/JunmeituPublic';
-import { TOONLOOK_STRIP_MARKER, toonLookSeed } from '../source/rules/ToonLookPublic';
-import { decodeManwaPublicImage, isManwaCoverUri, isManwaPageUri, MANWA_PAGE_FORMAT_HEADER, MANWA_PAGE_FORMAT } from '../source/ManwaPageFormat';
-import { rcp } from '@kit.RemoteCommunicationKit';
 import fs from '@ohos.file.fs';
 import util from '@ohos.util';
 import { Context } from '@kit.AbilityKit';
-import { HANABI_MEDIA_ORIGIN, HANABI_ORIGIN, HANABI_PAGE, resolveHanabiPage } from '../source/rules/HanabiPublic';
-import { restoreHanabiPages } from '../source/rules/HanabiPageFormat';
-import { DBM_CN_ORIGIN, DBM_CN_PAGE, resolveDbmCnImage } from '../source/rules/DbMultiverseCnPublic';
-import { readCccPublicImage } from '../source/rules/CccPublic';
-import { resolveTerraPage, TERRA_HISTORICUS_ORIGIN, TERRA_HISTORICUS_PAGE } from '../source/rules/TerraHistoricusPublic';
-import { resolveUtifaPage, UTIFA_MEDIA_ORIGIN, UTIFA_ORIGIN, UTIFA_PAGE } from '../source/rules/UtifaPublic';
+import { systemDateTime } from '@kit.BasicServicesKit';
 import { image } from '@kit.ImageKit';
 import { PageDescriptor, ResolvedImageSource } from '../domain/Models';
-import { ImageSourceResolver } from './ImageSourceResolver';
+import { ImageSourceResolver, OnlineImageScope } from './ImageSourceResolver';
 import { safeFileAccess, safeFileMkdir, safeFileRename, safeFileList, safeFileStat, safeFileUnlink, safeFileWrite } from '../platform/PlatformIo';
 
 import { readDocumentBytes, sha256Hex } from '../platform/DocumentFile';
-import { getSourceDohEndpoint, getSourceUserAgent, HopResponse, HttpTransportError, httpResponseHeader, isHttpRedirect,
-  logSourceHttp, parseHttpUrl, RequestCancellation, resolveHttpRedirect } from '../source/rules/LegadoHttp';
+import { getSourceUserAgent, HopResponse, httpResponseHeader, IncompleteHttpTransferError, isHttpRedirect, originOf,
+  RequestCancellation, requestCancellableHop, resolveHttpRedirect, retryAfterMilliseconds } from '../source/rules/LegadoHttp';
+import { isLegacyMangaDexImage, isMangaDexPage, MANGADEX_USER_AGENT, mangaDexImageAddress, mangaDexReportPauseStatus,
+  reportMangaDexImage, requireMangaDexConsent, reserveMangaDexReport } from '../source/rules/MangaDexPublic';
+import { DBM_CN_ORIGIN, DBM_CN_PAGE, resolveDbmCnImage } from '../source/rules/DbMultiverseCnPublic';
+import { resolveTerraPage, TERRA_HISTORICUS_ORIGIN, TERRA_HISTORICUS_PAGE } from '../source/rules/TerraHistoricusPublic';
 
 const MAX_IMAGE_RESPONSE_BYTES: number = 5 * 1024 * 1024;
 const MAX_IMAGE_REDIRECTS: number = 5;
+const MANHUA_PLUS_ORIGIN = 'https://manhuaplus.com';
+const WORDPRESS_FILE = /^https:\/\/([a-z0-9-]+)\.files\.wordpress\.com(\/\d{4}\/(?:0[1-9]|1[0-2])\/[\w.-]+\.(?:jpe?g|png|webp|gif))$/i;
+const CACHE_UUID: string = '[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}';
+const STAGED_IMAGE_NAME: RegExp = new RegExp('^[0-9a-f]{64}\\.img(?:\\.' + CACHE_UUID + ')?\\.tmp$', 'i');
+const READER_CACHE_NAME: RegExp = new RegExp('^honya-reader-' + CACHE_UUID + '$', 'i');
+const openReaderCacheDirs: Set<string> = new Set<string>();
+const imageRetryDeadlines: Map<string, number> = new Map();
 
 export interface ImageCacheOptions {
   readonly maxBytes?: number;
@@ -40,16 +34,12 @@ export interface ImageCacheOptions {
 
 /** API 26 HTTP image resolver with application-cache files and in-flight deduplication. */
 interface CacheEntry {
+  readonly verified: boolean;
   readonly path: string;
   readonly size: number;
   lastAccess: number;
   /** Monotonic access counter: breaks lastAccess ties when the clock has ms granularity. */
   seq: number;
-}
-
-interface ImageTransportError {
-  readonly code?: number;
-  readonly message?: string;
 }
 
 interface InFlightImage {
@@ -58,17 +48,28 @@ interface InFlightImage {
   subscribers: number;
 }
 
-class ImageHttpError extends Error {
+export class ImageHttpError extends Error {
   readonly status: number;
+  readonly requestSkipped: boolean;
 
-  constructor(status: number) {
-    super(`Image request failed: HTTP ${status}`);
+  constructor(status: number, requestSkipped: boolean = false) {
+    super(status === 429 ? '图片站点请求过于频繁，请稍后重试（HTTP 429）' :
+      status === 503 && requestSkipped ? 'MangaDex 加载报告服务暂不可用，请稍后重试（HTTP 503）' :
+        `Image request failed: HTTP ${status}`);
     this.status = status;
+    this.requestSkipped = requestSkipped;
+  }
+}
+
+export class UnsupportedAvifError extends Error {
+  constructor() {
+    super('当前设备无法原生显示 AVIF 图片');
   }
 }
 
 export class Api26ImageCache implements ImageSourceResolver {
   private readonly cacheDir: string;
+  private readonly temporaryReaderSession: boolean;
   private readonly maxBytes: number;
   private readonly connectTimeoutMs: number;
   private readonly readTimeoutMs: number;
@@ -81,24 +82,62 @@ export class Api26ImageCache implements ImageSourceResolver {
   private readonly inFlight: Map<string, InFlightImage> = new Map();
   private readonly evicting: Map<string, Promise<number>> = new Map();
   private readonly initializePromise: Promise<void>;
+  private readerSessionClosed: boolean = false;
 
-  constructor(context: Context, options: ImageCacheOptions = {}) {
-    this.cacheDir = `${context.cacheDir}/mihon-images`;
+  constructor(context: Context, options: ImageCacheOptions = {}, temporaryReaderSession: boolean = false) {
+    this.temporaryReaderSession = temporaryReaderSession;
+    this.cacheDir = temporaryReaderSession ? `${context.tempDir}/honya-reader-${util.generateRandomUUID()}` :
+      `${context.cacheDir}/mihon-images`;
     this.maxBytes = options.maxBytes ?? 256 * 1024 * 1024;
     this.connectTimeoutMs = options.connectTimeoutMs ?? 10000;
     this.readTimeoutMs = options.readTimeoutMs ?? 30000;
     this.maxRetries = options.maxRetries ?? 2;
-    this.initializePromise = this.initializeCache();
+    if (temporaryReaderSession) openReaderCacheDirs.add(this.cacheDir);
+    this.initializePromise = this.initializeCache(temporaryReaderSession ? undefined : context.tempDir);
   }
 
-  async cacheArchivePage(path: string, index: number, bytes: Uint8Array): Promise<ResolvedImageSource> {
+  async releaseReaderSession(): Promise<void> {
+    if (!this.temporaryReaderSession) return;
+    this.readerSessionClosed = true;
+    try {
+      await this.initializePromise;
+      const active = Array.from(this.inFlight.values());
+      for (const entry of active) entry.cancellation.cancel();
+      await Promise.all(active.map((entry: InFlightImage) => entry.request.catch(() => {})));
+      if (await safeFileAccess(this.cacheDir)) await fs.rmdir(this.cacheDir);
+    } catch (error) {
+      throw error instanceof Error ? error : new Error('释放临时阅读缓存失败');
+    } finally {
+      openReaderCacheDirs.delete(this.cacheDir);
+    }
+  }
+
+  async cacheArchivePage(path: string, index: number, bytes: Uint8Array, failedUrl?: string,
+    cancellation?: RequestCancellation): Promise<ResolvedImageSource> {
     await this.initializePromise;
     const key = await sha256Hex(new util.TextEncoder().encodeInto(`${path}:${index}`));
     const target = `${this.cacheDir}/${key}.img`;
-    if (!await safeFileAccess(target)) {
+    return this.requestFile(target, (shared) => this.cacheArchiveFile(key, target, bytes, shared, failedUrl), cancellation);
+  }
+
+  private async cacheArchiveFile(key: string, target: string, bytes: Uint8Array, cancellation: RequestCancellation,
+    failedUrl?: string): Promise<ResolvedImageSource> {
+    const url = `file://${target}`;
+    const exists = await safeFileAccess(target);
+    if (exists && url === failedUrl) {
+      const cached = await readDocumentBytes(target, bytes.byteLength, true).catch((): undefined => undefined);
+      if (cached?.byteLength === bytes.byteLength &&
+        new Uint8Array(cached).every((byte: number, index: number): boolean => byte === bytes[index])) {
+        throw new Error('离线归档页图无法解码');
+      }
+    }
+    if (!exists || url === failedUrl) {
+      await safeFileMkdir(this.cacheDir);
+      cancellation.throwIfCancelled();
       const staged = `${target}.${util.generateRandomUUID()}.tmp`;
       try {
         await safeFileWrite(staged, bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
+        cancellation.throwIfCancelled();
         await safeFileRename(staged, target);
       } finally {
         await safeFileUnlink(staged);
@@ -106,36 +145,67 @@ export class Api26ImageCache implements ImageSourceResolver {
     }
     this.remember(key, target, bytes.byteLength);
     await this.evictQuietly(key);
-    return { url: `file://${target}`, cacheKey: key };
+    return { url, cacheKey: key };
+  }
+
+  private requireOpenSession(): void {
+    if (this.readerSessionClosed) throw new Error('阅读会话已结束');
   }
 
   async resolve(page: PageDescriptor, failedUrl?: string,
+    continueDownload?: () => Promise<boolean>, cancellation?: RequestCancellation,
+    onlineScope?: OnlineImageScope): Promise<ResolvedImageSource> {
+    cancellation?.throwIfCancelled();
+    await this.initializePromise;
+    this.requireOpenSession();
+    if (!page.url) throw new Error('Image URL is empty');
+    const cacheKey: string = await sha256Hex(new util.TextEncoder().encodeInto(this.key(page)));
+    const filePath: string = `${this.cacheDir}/${cacheKey}.img`;
+    if (onlineScope && !this.evicting.has(filePath)) {
+      if (continueDownload && !await continueDownload()) throw new Error('图片下载已中断');
+      const cached = await this.cachedImage(page, cacheKey, filePath, failedUrl);
+      cancellation?.throwIfCancelled();
+      this.requireOpenSession();
+      if (cached) return cached;
+    }
+    const resolve = (request?: RequestCancellation): Promise<ResolvedImageSource> =>
+      this.resolveWithRetry(page, cacheKey, filePath, failedUrl, continueDownload, request);
+    return onlineScope ? onlineScope(page, resolve, cancellation) : resolve(cancellation);
+  }
+
+  private async resolveWithRetry(page: PageDescriptor, cacheKey: string, filePath: string, failedUrl?: string,
     continueDownload?: () => Promise<boolean>, cancellation?: RequestCancellation): Promise<ResolvedImageSource> {
     for (let attempt: number = 0; ; attempt++) {
       cancellation?.throwIfCancelled();
       if (continueDownload && !await continueDownload()) throw new Error('图片下载已中断');
       try {
-        return await this.resolveAttempt(page, failedUrl, cancellation);
+        return await this.requestFile(filePath, (shared: RequestCancellation): Promise<ResolvedImageSource> =>
+          this.resolveFile(page, cacheKey, filePath, failedUrl, shared), cancellation);
       } catch (error) {
         cancellation?.throwIfCancelled();
+        const rejected: boolean = error instanceof ImageHttpError && error.status >= 400 &&
+          error.status < 500 && error.status !== 408;
         const transient: boolean = error instanceof ImageHttpError &&
           (error.status === 502 || error.status === 503 || error.status === 504);
-        if (attempt >= this.maxRetries || (continueDownload && !transient)) {
+        const interruptedTransfer = error instanceof IncompleteHttpTransferError && attempt === 0;
+        if (this.readerSessionClosed || rejected || error instanceof UnsupportedAvifError || isMangaDexPage(page.url) ||
+          isLegacyMangaDexImage(page.url) ||
+          page.url.startsWith(DBM_CN_PAGE) || page.url.startsWith(TERRA_HISTORICUS_PAGE) ||
+          attempt >= this.maxRetries || (continueDownload && !transient && !interruptedTransfer)) {
           throw error instanceof Error ? error : new Error(String(error));
         }
-        await delay(250 * (attempt + 1));
+        const backoff = 250 * (attempt + 1);
+        if (cancellation) await cancellation.wait(backoff);
+        else await delay(backoff);
       }
     }
   }
 
-  private async resolveAttempt(page: PageDescriptor, failedUrl?: string,
+  private async requestFile(filePath: string, load: (shared: RequestCancellation) => Promise<ResolvedImageSource>,
     cancellation?: RequestCancellation): Promise<ResolvedImageSource> {
-    await this.initializePromise;
-    if (!page.url) throw new Error('Image URL is empty');
-    const cacheKey: string = await sha256Hex(new util.TextEncoder().encodeInto(this.key(page)));
-    const filePath: string = `${this.cacheDir}/${cacheKey}.img`;
     for (;;) {
       cancellation?.throwIfCancelled();
+      this.requireOpenSession();
       const active = this.inFlight.get(filePath);
       if (active) {
         if (!active.cancellation.cancelled) return this.subscribeImage(active, cancellation);
@@ -143,7 +213,11 @@ export class Api26ImageCache implements ImageSourceResolver {
         continue;
       }
       const shared = new RequestCancellation();
-      const request = this.resolveFile(page, cacheKey, filePath, failedUrl, shared);
+      const eviction = this.evicting.get(filePath);
+      const request = eviction ? eviction.then(() => {
+        shared.throwIfCancelled();
+        return load(shared);
+      }) : load(shared);
       const entry: InFlightImage = { request, cancellation: shared, subscribers: 0 };
       this.inFlight.set(filePath, entry);
       const clear = (): void => {
@@ -188,12 +262,16 @@ export class Api26ImageCache implements ImageSourceResolver {
 
   private async resolveFile(page: PageDescriptor, cacheKey: string, filePath: string, failedUrl: string | undefined,
     cancellation: RequestCancellation): Promise<ResolvedImageSource> {
-    const eviction: Promise<number> | undefined = this.evicting.get(filePath);
-    if (eviction) await eviction;
+    const cached = await this.cachedImage(page, cacheKey, filePath, failedUrl);
+    return cached ?? this.downloadOnce(page, cacheKey, filePath, cancellation);
+  }
+
+  private async cachedImage(page: PageDescriptor, cacheKey: string, filePath: string,
+    failedUrl?: string): Promise<ResolvedImageSource | undefined> {
     const fileUrl: string = `file://${filePath}`;
     if (failedUrl !== fileUrl) {
       const known: CacheEntry | undefined = this.entries.get(cacheKey);
-      if (known) {
+      if (known?.verified) {
         if (await safeFileAccess(filePath)) {
           this.touch(known);
           return { url: fileUrl, headers: page.headers, cacheKey };
@@ -206,21 +284,37 @@ export class Api26ImageCache implements ImageSourceResolver {
         }
       }
     }
-    return this.downloadOnce(page, cacheKey, filePath, cancellation);
+    return undefined;
   }
 
-  private async initializeCache(): Promise<void> {
+  private async initializeCache(readerTempDir?: string): Promise<void> {
     await safeFileMkdir(this.cacheDir);
     const names: string[] = await safeFileList(this.cacheDir);
     for (const name of names) {
-      if (!name.endsWith('.img')) continue;
+      const staged: boolean = STAGED_IMAGE_NAME.test(name);
+      if (!staged && !name.endsWith('.img')) continue;
       const path: string = `${this.cacheDir}/${name}`;
+      if (staged) await safeFileUnlink(path);
       const stat = await safeFileStat(path);
-      if (stat) this.remember(`disk:${name}`, path, stat.size);
+      try {
+        if (stat?.isFile()) this.remember(staged ? name : name.slice(0, -4), path, stat.size, false);
+      } catch (_) { continue; }
     }
     // The scan itself trims an oversized directory, so remember what it removed:
     // a startup caller asking about the cache should hear the truth, not 0.
     this.pendingEvictions = await this.evictToLimit();
+    if (!readerTempDir) return;
+    for (const name of await safeFileList(readerTempDir)) {
+      if (!READER_CACHE_NAME.test(name)) continue;
+      const path = `${readerTempDir}/${name}`;
+      try {
+        if ((await fs.lstat(path)).isDirectory() && !openReaderCacheDirs.has(path)) {
+          await fs.rmdir(path);
+        }
+      } catch (_) {
+        // Temporary storage can also be cleared by the system.
+      }
+    }
   }
 
   clearInFlight(): void {
@@ -229,177 +323,10 @@ export class Api26ImageCache implements ImageSourceResolver {
 
   private async downloadOnce(page: PageDescriptor, cacheKey: string, filePath: string,
     cancellation: RequestCancellation): Promise<ResolvedImageSource> {
-    let headers: Record<string, string> = emptyHeaders();
-    for (const name of Object.keys(page.headers ?? emptyHeaders())) {
-      if (name.toLowerCase() !== MANWA_PAGE_FORMAT_HEADER.toLowerCase()) headers[name] = page.headers?.[name] ?? '';
-    }
-    const userAgent = Object.keys(headers).find((name: string) => name.toLowerCase() === 'user-agent') ?? 'User-Agent';
-    if (!headers[userAgent]?.trim()) headers[userAgent] = getSourceUserAgent();
-    const toonlook: boolean = page.url.endsWith(TOONLOOK_STRIP_MARKER);
-    let url: string = toonlook ? page.url.slice(0, -TOONLOOK_STRIP_MARKER.length) : page.url;
-    if (toonlook) toonLookSeed(url);
-    const boyloveBlocks = boyloveImageStripCount(page.url);
-    const boylove = boyloveBlocks > 0 || url.startsWith(BOYLOVE_MEDIA + '/');
-    if (boyloveBlocks > 0) url = page.url.substring(0, page.url.indexOf(BOYLOVE_STRIPS));
-    const roumanwu: boolean = page.url.endsWith(ROUMANWU_MARKER);
-    let roumanwuBlocks: number = 0;
-    if (roumanwu) {
-      url = page.url.slice(0, -ROUMANWU_MARKER.length);
-      roumanwuBlocks = roumanwuBlockCount(url);
-    }
-    const favcomic: boolean = page.url.endsWith(FAVCOMIC_MARKER);
-    if (favcomic) {
-      url = page.url.slice(0, -FAVCOMIC_MARKER.length);
-      if (!isFavComicPageUri(url)) throw new Error('喜漫漫画公开图片地址无效');
-    }
-    if (page.url.startsWith(JUNMEITU_PAGE)) {
-      url = await resolveJunmeituPage(page.url, cancellation);
-      headers['Referer'] = JUNMEITU_ORIGIN + '/';
-    }
-    let payload: ArrayBuffer;
-    let contentType: string;
-    if (page.url.startsWith(HANABI_PAGE)) {
-      const target = await resolveHanabiPage(page.url, cancellation);
-      if (parseHttpUrl(target.url).origin !== HANABI_MEDIA_ORIGIN) throw new Error('花火漫画游客图片来源无效');
-      const publicHeaders: Record<string, string> = { 'User-Agent': getSourceUserAgent(), 'Referer': HANABI_ORIGIN + '/' };
-      const response = await this.requestImageHop(target.url, publicHeaders, cancellation);
-      if (response.responseCode !== 200) throw new ImageHttpError(response.responseCode);
-      if (!(response.result instanceof ArrayBuffer) || response.result.byteLength > MAX_IMAGE_RESPONSE_BYTES ||
-        imageSignatureStatus(new Uint8Array(response.result)) !== true ||
-        !httpResponseHeader(response, 'content-type').toLowerCase().startsWith('image/webp')) {
-        throw new Error('花火漫画游客图片响应无效');
-      }
-      cancellation.throwIfCancelled();
-      payload = await restoreHanabiPages(response.result, target.ticket, target.nonce);
-      contentType = 'image/png';
-    } else if (page.url.startsWith(PANDA_PAGE_PREFIX)) {
-      payload = await readPandaArchiveImage(page.url, async (address: string, range: string): Promise<HopResponse> => {
-        const archiveHeaders: Record<string, string> = { 'User-Agent': getSourceUserAgent(), 'Referer': PANDA_ORIGIN + '/',
-          'Range': range, 'Accept-Encoding': 'identity' };
-        return this.requestImageHop(address, archiveHeaders, cancellation);
-      });
-      contentType = 'application/octet-stream';
-    } else if (page.url.startsWith(JCOMIC_PAGE)) {
-      let target: JComicPageTarget = await resolveJComicPage(page.url, cancellation);
-      url = target.url;
-      let response: HopResponse = await this.requestImageHop(url, target.headers, cancellation);
-      if (response.responseCode === 403) {
-        target = await resolveJComicPage(page.url, cancellation, true);
-        url = target.url;
-        response = await this.requestImageHop(url, target.headers, cancellation);
-      }
-      if (response.responseCode !== 200) throw new ImageHttpError(response.responseCode);
-      if (!(response.result instanceof ArrayBuffer)) throw new Error('JComic 图片数据无效');
-      payload = response.result;
-      contentType = httpResponseHeader(response, 'content-type');
-    } else if (page.url.startsWith('ccc-public:')) {
-      payload = await readCccPublicImage(page.url, async (address: string): Promise<ArrayBuffer> => {
-        const publicHeaders: Record<string, string> = { 'User-Agent': getSourceUserAgent(), 'Referer': 'https://www.creative-comic.tw/' };
-        const response: HopResponse = await this.requestImageHop(address, publicHeaders, cancellation);
-        if (response.responseCode !== 200) throw new ImageHttpError(response.responseCode);
-        if (!(response.result instanceof ArrayBuffer)) throw new Error('CCC 图片响应格式无效');
-        return response.result;
-      }, cancellation);
-      contentType = 'image/jpeg';
-    } else {
-      const dbmCn: boolean = page.url.startsWith(DBM_CN_PAGE);
-      const terra: boolean = page.url.startsWith(TERRA_HISTORICUS_PAGE);
-      const utifa: boolean = page.url.startsWith(UTIFA_PAGE);
-      const mangabz: boolean = page.url.startsWith(MANGABZ_PAGE);
-      if (mangabz) {
-        url = await resolveMangabzPage(page.url, cancellation);
-        const agent: string = headers[userAgent];
-        headers = emptyHeaders();
-        headers[userAgent] = agent;
-        headers['Referer'] = mangabzPageReferer(page.url);
-      }
-      let utifaSigned: string = '';
-      if (dbmCn) {
-        url = await resolveDbmCnImage(page.url, cancellation);
-        headers['Referer'] = DBM_CN_ORIGIN + '/cn/';
-      }
-      if (terra) {
-        url = await resolveTerraPage(page.url, cancellation);
-        headers['Referer'] = TERRA_HISTORICUS_ORIGIN + '/';
-      }
-      if (utifa) {
-        utifaSigned = await resolveUtifaPage(page.url, cancellation);
-        url = utifaSigned;
-        const agent: string = headers[userAgent];
-        headers = emptyHeaders();
-        headers[userAgent] = agent;
-        headers['Referer'] = UTIFA_ORIGIN + '/';
-      }
-      let response = await this.requestImageHop(url, headers, cancellation);
-      if (terra && response.responseCode === 403) {
-        url = await resolveTerraPage(page.url, cancellation);
-        response = await this.requestImageHop(url, headers, cancellation);
-      }
-      if (mangabz && response.responseCode === 403) {
-        url = await resolveMangabzPage(page.url, cancellation, url);
-        response = await this.requestImageHop(url, headers, cancellation);
-      }
-      let refreshedUtifa: boolean = false;
-      for (let redirects: number = 0; isHttpRedirect(response.responseCode) || (utifa && !refreshedUtifa && response.responseCode === 403);) {
-        if (response.responseCode === 403) {
-          refreshedUtifa = true;
-          url = await resolveUtifaPage(page.url, cancellation, utifaSigned);
-        } else {
-          if (redirects++ >= MAX_IMAGE_REDIRECTS) throw new Error('图片重定向次数超出限制');
-          url = resolveHttpRedirect(url, httpResponseHeader(response, 'location'),
-            utifa ? (origin: string): boolean => origin === UTIFA_MEDIA_ORIGIN :
-              mangabz ? (origin: string): boolean => origin === MANGABZ_MEDIA :
-                boylove ? (origin: string): boolean => origin === BOYLOVE_MEDIA :
-                roumanwu ? isRoumanwuImageOrigin :
-                  favcomic ? (origin: string): boolean => origin === FAVCOMIC_MEDIA :
-                  toonlook ? (origin: string): boolean => origin === 'https://img.toonlook.com' : undefined);
-        }
-        response = await this.requestImageHop(url, headers, cancellation);
-      }
-      if (response.responseCode < 200 || response.responseCode >= 300) {
-        throw new ImageHttpError(response.responseCode);
-      }
-      if (!(response.result instanceof ArrayBuffer)) throw new Error('Image response is not an ArrayBuffer');
-      if (response.result.byteLength === 0) throw new Error('Image response is empty');
-      if (response.result.byteLength > MAX_IMAGE_RESPONSE_BYTES) throw new Error('图片响应超出大小限制');
-      payload = response.result;
-      contentType = httpResponseHeader(response, 'content-type');
-    }
-    if (payload.byteLength === 0 || payload.byteLength > MAX_IMAGE_RESPONSE_BYTES) throw new Error('图片响应超出大小限制');
-    if (favcomic) {
-      cancellation.throwIfCancelled();
-      payload = await decodeFavComicImage(payload);
-    }
-    if (!await isImagePayload(payload, contentType)) {
-      if (page.headers?.[MANWA_PAGE_FORMAT_HEADER] !== MANWA_PAGE_FORMAT ||
-        (!isManwaPageUri(url) && !isManwaCoverUri(url))) throw new Error('Response is not a supported image');
-      payload = await decodeManwaPublicImage(payload);
-      if (!await isImagePayload(payload, 'image/jpeg')) throw new Error('无效的漫蛙图片内容');
-    }
-    if (boyloveBlocks > 0) {
-      cancellation.throwIfCancelled();
-      payload = await restoreBoyloveImage(payload, boyloveBlocks);
-      if (payload.byteLength > MAX_IMAGE_RESPONSE_BYTES || !await isImagePayload(payload, 'image/jpeg')) {
-        throw new Error('香香腐宅图片重排结果无效');
-      }
-    }
-    if (roumanwu) {
-      cancellation.throwIfCancelled();
-      payload = await restoreRoumanwuImage(payload, roumanwuBlocks);
-      if (payload.byteLength > MAX_IMAGE_RESPONSE_BYTES || !await isImagePayload(payload, contentType)) {
-        throw new Error('肉漫屋图片重排结果无效');
-      }
-    }
-    if (toonlook) {
-      cancellation.throwIfCancelled();
-      payload = await restoreToonLookImage(payload, url);
-      if (payload.byteLength > MAX_IMAGE_RESPONSE_BYTES || !await isImagePayload(payload, contentType)) {
-        throw new Error('ToonLook 图片重排结果无效');
-      }
-    }
-    const tempPath: string = `${filePath}.tmp`;
+    const payload = await this.loadImage(page, cancellation);
+    const tempPath: string = `${filePath}.${util.generateRandomUUID()}.tmp`;
+    await safeFileMkdir(this.cacheDir);
     cancellation.throwIfCancelled();
-    await safeFileUnlink(tempPath);
     try {
       await safeFileWrite(tempPath, payload);
       cancellation.throwIfCancelled();
@@ -412,72 +339,151 @@ export class Api26ImageCache implements ImageSourceResolver {
     return { url: `file://${filePath}`, headers: page.headers, cacheKey };
   }
 
-  private async requestImageHop(address: string, headers: Record<string, string>,
-    cancellation: RequestCancellation): Promise<HopResponse> {
-    cancellation.throwIfCancelled();
-    const target = parseHttpUrl(address);
-    const request = new rcp.Request(target.href, 'GET', headers);
-    const chunks: ArrayBuffer[] = [];
-    let size = 0;
-    let oversized = false;
-    const started = Date.now();
-    const label = `GET ${target.origin}`;
-    const endpoint = getSourceDohEndpoint();
-    const configuration: rcp.Configuration = {
-      transfer: { autoRedirect: false, timeout: { connectMs: this.connectTimeoutMs, transferMs: this.readTimeoutMs } }
-    };
-    if (endpoint) configuration.dns = { dnsOverHttps: { url: endpoint } };
-    const session = rcp.createSession({ requestConfiguration: configuration });
-    configuration.tracing = {
-      httpEventsHandler: {
-        onDataReceive: (data: ArrayBuffer): void => {
-          if (oversized || cancellation.cancelled) return;
-          if (size + data.byteLength > MAX_IMAGE_RESPONSE_BYTES) {
-            oversized = true;
-            try { session.cancel(request); } catch (_) {}
-            return;
+  private async loadImage(page: PageDescriptor, cancellation: RequestCancellation): Promise<ArrayBuffer> {
+    if (isMangaDexPage(page.url)) {
+      const consent = requireMangaDexConsent();
+      const unsubscribe = consent.subscribe((): void => { cancellation.cancel(); });
+      try {
+        const first = await mangaDexImageAddress(page.url, cancellation);
+        const headers: Record<string, string> = { 'User-Agent': MANGADEX_USER_AGENT };
+        try {
+          return await this.fetchImage(first.address, headers, cancellation, true);
+        } catch (error) {
+          cancellation.throwIfCancelled();
+          if (error instanceof UnsupportedAvifError) throw error;
+          if (error instanceof ImageHttpError && (error.status === 429 || error.requestSkipped)) throw error;
+          const fresh = await mangaDexImageAddress(page.url, cancellation, first);
+          return await this.fetchImage(fresh.address, headers, cancellation, true);
+        }
+      } catch (error) {
+        requireMangaDexConsent(consent);
+        throw error instanceof Error ? error : new Error(String(error));
+      } finally {
+        unsubscribe();
+      }
+    }
+    if (isLegacyMangaDexImage(page.url)) throw new Error('请刷新本章 MangaDex 图片地址');
+    if (page.url.startsWith(DBM_CN_PAGE)) {
+      const address = await resolveDbmCnImage(page.url, cancellation);
+      return this.fetchImage(address, { 'Referer': DBM_CN_ORIGIN + '/', 'User-Agent': getSourceUserAgent() },
+        cancellation, false);
+    }
+    if (page.url.startsWith(TERRA_HISTORICUS_PAGE)) {
+      const headers: Record<string, string> = { 'Referer': TERRA_HISTORICUS_ORIGIN + '/', 'User-Agent': getSourceUserAgent() };
+      const address = await resolveTerraPage(page.url, cancellation);
+      try {
+        return await this.fetchImage(address, headers, cancellation, false);
+      } catch (error) {
+        cancellation.throwIfCancelled();
+        if (!(error instanceof ImageHttpError) || error.status !== 403) {
+          throw error instanceof Error ? error : new Error(String(error));
+        }
+        return this.fetchImage(await resolveTerraPage(page.url, cancellation), headers, cancellation, false);
+      }
+    }
+    let headers: Record<string, string> = emptyHeaders();
+    for (const name of Object.keys(page.headers ?? emptyHeaders())) {
+      headers[name] = page.headers?.[name] ?? '';
+    }
+    const userAgent = Object.keys(headers).find((name: string) => name.toLowerCase() === 'user-agent') ?? 'User-Agent';
+    if (!headers[userAgent]?.trim()) headers[userAgent] = getSourceUserAgent();
+    return this.fetchImage(page.url, headers, cancellation, false);
+  }
+
+  private async fetchImage(url: string, headers: Record<string, string>, cancellation: RequestCancellation,
+    mangaDex: boolean): Promise<ArrayBuffer> {
+    let started = mangaDex ? systemDateTime.getUptime(systemDateTime.TimeType.STARTUP) : 0;
+    let duration: number | undefined;
+    let response: HopResponse | undefined;
+    let success: boolean = false;
+    let requestSkipped = false;
+    let releaseReport: (() => void) | undefined;
+    try {
+      for (let redirects: number = 0; ;) {
+        if (mangaDex && !releaseReport) {
+          const waiting = systemDateTime.getUptime(systemDateTime.TimeType.STARTUP);
+          const slot = await reserveMangaDexReport(originOf(url), cancellation);
+          if (typeof slot === 'number') {
+            if (slot) throw new ImageHttpError(slot, true);
+          } else {
+            releaseReport = slot;
           }
-          size += data.byteLength;
-          chunks.push(data);
+          started += systemDateTime.getUptime(systemDateTime.TimeType.STARTUP) - waiting;
+        }
+        response = await this.requestImageHop(url, headers, cancellation, mangaDex);
+        if (!isHttpRedirect(response.responseCode)) break;
+        if (redirects++ >= MAX_IMAGE_REDIRECTS) throw new Error('图片重定向次数超出限制');
+        const location = httpResponseHeader(response, 'location');
+        const upload = mangaDex ? null : WORDPRESS_FILE.exec(url);
+        const referer = Object.keys(headers).find((key: string): boolean => key.toLowerCase() === 'referer');
+        if (upload && referer && originOf(headers[referer]) === MANHUA_PLUS_ORIGIN &&
+          location === `https://${upload[1]}.wordpress.com/wp-content/uploads${upload[2]}`) {
+          url = location;
+          headers = { 'User-Agent': getSourceUserAgent(), 'Referer': `${MANHUA_PLUS_ORIGIN}/` };
+        } else {
+          url = resolveHttpRedirect(url, location);
         }
       }
-    };
-    request.configuration = configuration;
-    const unsubscribe = cancellation.subscribe(() => { try { session.cancel(request); } catch (_) {} });
-    logSourceHttp(`→ ${label}`, headers);
-    try {
-      const response = await session.fetch(request);
-      cancellation.throwIfCancelled();
-      if (oversized) throw new Error('图片响应超出大小限制');
-      const normalized: Record<string, string> = {};
-      for (const key of Object.keys(response.headers)) {
-        const value = response.headers[key];
-        if (typeof value === 'string') normalized[key] = value;
-        else if (value && value.length > 0) normalized[key] = value[0];
+      if (mangaDex) duration = systemDateTime.getUptime(systemDateTime.TimeType.STARTUP) - started;
+      if (response.responseCode < 200 || response.responseCode >= 300) {
+        throw new ImageHttpError(response.responseCode);
       }
-      logSourceHttp(`← ${response.statusCode} ${label} (${Date.now() - started} ms)`, normalized);
-      if (size === 0) return { responseCode: response.statusCode, header: normalized, result: response.body };
-      const body = new Uint8Array(size);
-      let offset = 0;
-      for (const chunk of chunks) {
-        body.set(new Uint8Array(chunk), offset);
-        offset += chunk.byteLength;
+      if (!(response.result instanceof ArrayBuffer)) throw new Error('Image response is not an ArrayBuffer');
+      if (response.result.byteLength === 0) throw new Error('Image response is empty');
+      if (response.result.byteLength > MAX_IMAGE_RESPONSE_BYTES) throw new Error('图片响应超出大小限制');
+      const payload: ArrayBuffer = response.result;
+      const avif = avifContainerStatus(payload);
+      if (avif === true && !image.getImageSourceSupportedFormats().includes('image/avif')) {
+        success = true;
+        throw new UnsupportedAvifError();
       }
-      return { responseCode: response.statusCode, header: normalized, result: body.buffer };
+      if (!await isImagePayload(payload, httpResponseHeader(response, 'content-type'), avif)) {
+        throw new Error('Response is not a supported image');
+      }
+      success = true;
+      return payload;
     } catch (error) {
-      cancellation.throwIfCancelled();
-      if (oversized) throw new Error('图片响应超出大小限制');
-      const native = error as ImageTransportError;
-      logSourceHttp(`← 失败 ${native.code ?? 'unknown'} ${label} (${Date.now() - started} ms)`);
-      const message = native.message || '图片请求失败';
-      if ([1007900006, 1007900007, 1007900028, 1007900052, 1007900055, 1007900056].includes(native.code ?? 0)) {
-        throw new HttpTransportError(message);
-      }
-      throw new Error(message);
+      requestSkipped = error instanceof ImageHttpError && error.requestSkipped;
+      throw error instanceof Error ? error : new Error(String(error));
     } finally {
-      unsubscribe();
-      session.close();
+      if (releaseReport && !cancellation.cancelled && !requestSkipped) {
+        const bytes = response?.result instanceof ArrayBuffer ? response.result.byteLength : 0;
+        const cached = response !== undefined && httpResponseHeader(response, 'x-cache').startsWith('HIT');
+        reportMangaDexImage(url, success, bytes,
+          duration ?? systemDateTime.getUptime(systemDateTime.TimeType.STARTUP) - started, cached).finally(releaseReport);
+      } else {
+        releaseReport?.();
+      }
     }
+  }
+
+  private async requestImageHop(address: string, headers: Record<string, string>,
+    cancellation: RequestCancellation, mangaDex: boolean): Promise<HopResponse> {
+    const origin = originOf(address);
+    const response = await requestCancellableHop(address, {
+      header: headers, maxLimit: MAX_IMAGE_RESPONSE_BYTES,
+      connectTimeout: this.connectTimeoutMs, readTimeout: this.readTimeoutMs
+    }, cancellation, () => {
+      if (mangaDex) requireMangaDexConsent();
+      const previous = imageRetryDeadlines.get(origin);
+      if (previous !== undefined && previous > systemDateTime.getUptime(systemDateTime.TimeType.STARTUP)) {
+        throw new ImageHttpError(429, true);
+      }
+      const reportPause = mangaDex ? mangaDexReportPauseStatus(origin) : 0;
+      if (reportPause) throw new ImageHttpError(reportPause, true);
+      if (previous !== undefined) imageRetryDeadlines.delete(origin);
+    }, '图片');
+    if (response.responseCode === 429) {
+      const wait = retryAfterMilliseconds(response) ?? 0;
+      const now = systemDateTime.getUptime(systemDateTime.TimeType.STARTUP);
+      if (wait > 0 && Number.isSafeInteger(Math.ceil(now + wait))) {
+        for (const entry of imageRetryDeadlines.entries()) {
+          if (entry[1] <= now) imageRetryDeadlines.delete(entry[0]);
+        }
+        imageRetryDeadlines.set(origin, Math.max(now + wait, imageRetryDeadlines.get(origin) ?? 0));
+      }
+    }
+    return response;
   }
 
   /**
@@ -497,16 +503,10 @@ export class Api26ImageCache implements ImageSourceResolver {
     return trimFromInit + await this.evictToLimit();
   }
 
-  private remember(cacheKey: string, path: string, size: number): void {
-    for (const item of this.entries.entries()) {
-      const key: string = item[0];
-      const entry: CacheEntry = item[1];
-      if (key === cacheKey || entry.path === path) {
-        this.entries.delete(key);
-        this.currentBytes -= entry.size;
-      }
-    }
-    this.entries.set(cacheKey, { path, size, lastAccess: Date.now(), seq: this.accessSeq++ });
+  private remember(cacheKey: string, path: string, size: number, verified: boolean = true): void {
+    const previous = this.entries.get(cacheKey);
+    if (previous) this.currentBytes -= previous.size;
+    this.entries.set(cacheKey, { path, size, verified, lastAccess: Date.now(), seq: this.accessSeq++ });
     this.currentBytes += size;
   }
 
@@ -587,7 +587,13 @@ function emptyHeaders(): Record<string, string> {
 }
 
 
-export async function longPageDecodeSize(uri: string): Promise<image.Size | undefined> {
+export interface ReaderImageSize {
+  readonly width: number;
+  readonly height: number;
+  readonly regionSize?: image.Size;
+}
+
+export async function longPageDecodeSize(uri: string, split: boolean = false): Promise<ReaderImageSize | undefined> {
   if (!uri.startsWith('file://')) return undefined;
   try {
     const file = await fs.open(uri, fs.OpenMode.READ_ONLY);
@@ -603,7 +609,8 @@ export async function longPageDecodeSize(uri: string): Promise<image.Size | unde
           return { width, height };
         }
         const scale = Math.min(4096 / height, Math.sqrt(4194304 / (width * height)));
-        return { width: Math.max(1, Math.floor(width * scale)), height: Math.floor(height * scale) };
+        return { width: Math.max(1, Math.floor(width * scale)), height: Math.floor(height * scale),
+          regionSize: split && height <= 65536 && width * height <= 80000000 ? info.size : undefined };
       } finally {
         await source.release();
       }
@@ -615,9 +622,37 @@ export async function longPageDecodeSize(uri: string): Promise<image.Size | unde
   }
 }
 
-export async function decodeReaderTransitionPreview(uri: string): Promise<image.PixelMap | null> {
-  const file = await fs.open(uri, fs.OpenMode.READ_ONLY);
+export async function decodeReaderImageRegion(uri: string, region: image.Region): Promise<image.PixelMap> {
+  let file: fs.File | undefined;
   try {
+    file = await fs.open(uri, fs.OpenMode.READ_ONLY);
+    const source = image.createImageSource(file.fd);
+    try {
+      const scale = Math.min(1, 1536 / region.size.width);
+      return await source.createPixelMap({
+        desiredRegion: region,
+        desiredSize: {
+          width: Math.max(1, Math.round(region.size.width * scale)),
+          height: Math.max(1, Math.round(region.size.height * scale))
+        },
+        cropAndScaleStrategy: image.CropAndScaleStrategy.CROP_FIRST
+      });
+    } finally {
+      await source.release();
+    }
+  } catch (error) {
+    throw error instanceof Error ? error : new Error('分区图片解码失败');
+  } finally {
+    if (file) {
+      try { await fs.close(file); } catch (_) { console.warn('关闭阅读图片文件失败'); }
+    }
+  }
+}
+
+export async function decodeReaderTransitionPreview(uri: string): Promise<image.PixelMap | null> {
+  let file: fs.File | undefined;
+  try {
+    file = await fs.open(uri, fs.OpenMode.READ_ONLY);
     const source = image.createImageSource(file.fd);
     try {
       const info = await source.getImageInfo();
@@ -631,8 +666,12 @@ export async function decodeReaderTransitionPreview(uri: string): Promise<image.
     } finally {
       await source.release();
     }
+  } catch (error) {
+    return null;
   } finally {
-    await fs.close(file.fd);
+    if (file) {
+      try { await fs.close(file); } catch (_) { console.warn('关闭阅读图片文件失败'); }
+    }
   }
 }
 
@@ -658,6 +697,9 @@ export async function verifyLocalImageSize(path: string, decodeAvif: boolean = f
     }
     if (/^\s*(?:<!doctype\s+html\b|<(?:html|head|body)(?:\s|>))/i.test(prefix)) return null;
     if (await hasNativeImageMetadata(payload, false, maxPixels)) return payload.byteLength;
+    if (/^\s*(?:error\s*:|(?:[45]\d{2}\s+)?(?:access denied|unauthorized|forbidden|not found|too many requests|bad gateway|service unavailable)\b)/i.test(prefix)) {
+      return null;
+    }
   } catch (_) {
     return undefined;
   }
@@ -676,8 +718,7 @@ export async function cbzPageExtension(payload: ArrayBuffer):
   return 'webp';
 }
 
-function avifContainerStatus(payload: ArrayBuffer): boolean | undefined {
-  const view = new DataView(payload);
+function avifBrandEnd(view: DataView): number | undefined {
   if (view.byteLength < 12 || view.getUint32(4) !== 0x66747970) return undefined;
   const avifBrand: number = 0x61766966;
   const brandEnd: number = view.getUint32(0);
@@ -685,7 +726,29 @@ function avifContainerStatus(payload: ArrayBuffer): boolean | undefined {
   for (let offset: number = 16; !avif && offset + 4 <= Math.min(brandEnd, view.byteLength); offset += 4) {
     avif = view.getUint32(offset) === avifBrand;
   }
-  if (!avif) return undefined;
+  return avif ? brandEnd : undefined;
+}
+
+export async function hasAvifFileHeader(uri: string): Promise<boolean> {
+  if (!uri.startsWith('file://')) return false;
+  try {
+    const file = await fs.open(uri, fs.OpenMode.READ_ONLY);
+    try {
+      const header = new ArrayBuffer(128);
+      const length = await fs.read(file.fd, header);
+      return avifBrandEnd(new DataView(header, 0, length)) !== undefined;
+    } finally {
+      await fs.close(file.fd);
+    }
+  } catch (_) {
+    return false;
+  }
+}
+
+function avifContainerStatus(payload: ArrayBuffer): boolean | undefined {
+  const view = new DataView(payload);
+  const brandEnd = avifBrandEnd(view);
+  if (brandEnd === undefined) return undefined;
   if (brandEnd < 16 || brandEnd % 4 !== 0 || brandEnd > view.byteLength) return false;
 
   let sawMetadata: boolean = false;
@@ -832,8 +895,7 @@ function hasCompleteWebpChunks(bytes: Uint8Array): boolean {
   return offset === end;
 }
 
-async function isImagePayload(payload: ArrayBuffer, contentType: string): Promise<boolean> {
-  const avif: boolean | undefined = avifContainerStatus(payload);
+async function isImagePayload(payload: ArrayBuffer, contentType: string, avif?: boolean): Promise<boolean> {
   if (avif !== undefined) return avif && await hasNativeImageMetadata(payload);
   const signature: boolean | undefined = imageSignatureStatus(new Uint8Array(payload));
   if (signature !== undefined) return signature;

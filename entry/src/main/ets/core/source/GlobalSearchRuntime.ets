@@ -1,5 +1,6 @@
 import { SourceCatalogEntry } from './SourceCatalog';
 import { SourceAdapter, SourceMangaResult } from './SourceAdapterContracts';
+import type { RequestCancellation } from './rules/LegadoHttp';
 
 export interface SourceSearchTarget {
   readonly entry: SourceCatalogEntry;
@@ -44,7 +45,8 @@ export class GlobalSearchRuntime {
   }
 
   async run(targets: SourceSearchTarget[], query: string,
-    onProgress?: (outcome: SourceSearchOutcome) => void, pinned: string[] = []): Promise<SourceSearchOutcome[]> {
+    onProgress?: (outcome: SourceSearchOutcome) => void, pinned: string[] = [],
+    cancellation?: RequestCancellation): Promise<SourceSearchOutcome[]> {
     const outcomes: SourceSearchOutcome[] = targets.map((target: SourceSearchTarget): SourceSearchOutcome => ({
       entry: target.entry,
       items: [],
@@ -52,23 +54,24 @@ export class GlobalSearchRuntime {
     }));
     let cursor: number = 0;
     const worker = async (): Promise<void> => {
-      while (cursor < targets.length) {
+      while (cursor < targets.length && !cancellation?.cancelled) {
         const index: number = cursor;
         cursor++;
         const target: SourceSearchTarget = targets[index];
         try {
-          const page = await target.adapter.search(query, 1);
+          const page = await target.adapter.search(query, 1, cancellation);
           outcomes[index] = { entry: target.entry, items: page.items, error: '' };
         } catch (error) {
           outcomes[index] = { entry: target.entry, items: [], error: error instanceof Error ? error.message : String(error) };
         }
-        reportSourceSearchOutcome(outcomes[index], onProgress);
+        if (!cancellation?.cancelled) reportSourceSearchOutcome(outcomes[index], onProgress);
       }
     };
     const workers: Array<Promise<void>> = [];
     const workerCount: number = Math.min(this.concurrency, targets.length);
     for (let index: number = 0; index < workerCount; index++) workers.push(worker());
     await Promise.all(workers);
+    cancellation?.throwIfCancelled();
     return outcomes.sort((a: SourceSearchOutcome, b: SourceSearchOutcome): number => compareSearchOutcomes(a, b, pinned));
   }
 }

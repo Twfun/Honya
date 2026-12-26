@@ -6,13 +6,15 @@ import { backDispatcher } from '../core/navigation/BackDispatcher';
 import { SourceCatalogEntry } from '../core/source/SourceCatalog';
 import { adapterSupports, SourceAdapter, SourceExploreCategory, SourceMangaPage, SourceMangaResult } from '../core/source/SourceAdapterContracts';
 import { sourceRuntime } from '../core/source/SourceRuntime';
+import { RequestCancellation } from '../core/source/rules/LegadoHttp';
 import { LibraryRepository } from '../core/library/LibraryRepository';
 import { MangaSummary } from '../core/domain/Models';
 import { libraryRuntime } from '../core/data/LibraryRuntime';
+import { setSourceMangaFavorite } from '../core/data/LibraryUpdateRuntime';
 import { readableThemeAccent } from '../core/data/ThemePalette';
 import { SourceMangaPage as SourceMangaDetailPage } from './SourceMangaPage';
 import { SourceLogo } from './components/SourceLogo';
-import { pageMotion, searchMotion } from './components/PageMotion';
+import { pageMotion, searchMotion, searchResultMotion } from './components/PageMotion';
 
 const RESULT_BATCH_SIZE: number = 16;
 
@@ -51,6 +53,42 @@ struct SourceBrowseCover {
     }
     .width('100%').aspectRatio(0.75).backgroundColor(this.themeCardBg)
     .accessibilityLevel('no-hide-descendants')
+  }
+}
+
+@Component
+export struct SourceFavoriteBadge {
+  @Prop title: string = '';
+  @Prop favorite: boolean = false;
+  @Prop saving: boolean = false;
+  onToggle: () => void = (): void => {};
+  @StorageProp('appThemeCardBg') private themeCardBg: string = '#F3EDF7';
+  @StorageProp('appThemeDivider') private themeDivider: string = '#E6E0E9';
+  @StorageProp('appThemePrimary') private themePrimary: string = '#6750A4';
+  @StorageProp('appThemeOnPrimary') private themeOnPrimary: string = '#FFFFFF';
+
+  build() {
+    Button({ type: ButtonType.Circle }) {
+      Stack() {
+        if (this.saving) {
+          LoadingProgress().width(12).height(12).color(this.favorite ? this.themeOnPrimary : this.themePrimary)
+        } else {
+          SymbolGlyph(this.favorite ? $r('sys.symbol.checkmark') : $r('sys.symbol.plus'))
+            .fontSize(12).fontColor([this.favorite ? this.themeOnPrimary : this.themePrimary])
+        }
+      }
+      .width(20).height(20).borderRadius(10)
+      .translate({ x: 3, y: -3 })
+      .backgroundColor(this.favorite ? this.themePrimary : '#E6' + this.themeCardBg.substring(1))
+      .border({ width: this.favorite ? 0 : 1, color: this.themeDivider, radius: 10 })
+    }
+    .width(34).height(34).padding(0).margin({ top: 4, right: 4 })
+    .backgroundColor(Color.Transparent)
+    .accessibilityText(this.saving ? '正在更新书架' :
+      (this.favorite ? `将${this.title}移出书架` : `将${this.title}加入书架`))
+    .accessibilitySelected(this.favorite)
+    .hitTestBehavior(HitTestMode.Block)
+    .onClick(() => { if (!this.saving) this.onToggle(); })
   }
 }
 
@@ -105,10 +143,17 @@ export struct SourceBrowsePage {
   private shelfReadId: number = 0;
   private listGeneration: number = 0;
   private requestId: number = 0;
+  private listRequest?: RequestCancellation;
   private focusSearchOnMount: boolean = false;
   private retryRequest?: () => void;
 
-  aboutToDisappear(): void { this.requestId++; this.shelfReadId++; this.listGeneration++; backDispatcher.remove('sourceBrowse'); }
+  aboutToDisappear(): void {
+    this.requestId++;
+    this.shelfReadId++;
+    this.listGeneration++;
+    this.cancelListRequest();
+    backDispatcher.remove('sourceBrowse');
+  }
 
   aboutToAppear(): void {
     backDispatcher.register('sourceBrowse', (): boolean => {
@@ -138,7 +183,7 @@ export struct SourceBrowsePage {
     this.loading = true;
     this.errorMessage = '';
     sourceRuntime.getAdapter(this.source).then((adapter: SourceAdapter) => {
-      if (initialRequest !== this.requestId) return;
+      if (initialRequest !== this.requestId || !this.open) return;
       this.adapter = adapter;
       this.adapterReady = true;
       this.supportsExplore = adapterSupports(adapter, 'explore');
@@ -151,7 +196,7 @@ export struct SourceBrowsePage {
         this.loading = false;
       }
     }).catch((error: Error) => {
-      if (initialRequest !== this.requestId) return;
+      if (initialRequest !== this.requestId || !this.open) return;
       this.errorMessage = error.message || '无法打开图源';
       this.loading = false;
       this.retryRequest = () => this.initAdapter();
@@ -161,6 +206,7 @@ export struct SourceBrowsePage {
   private changeListContext(): void {
     this.listGeneration++;
     this.requestId++;
+    this.cancelListRequest();
     this.results = [];
     this.visibleLimit = RESULT_BATCH_SIZE;
     this.hasNextPage = false;
@@ -170,9 +216,20 @@ export struct SourceBrowsePage {
     this.retryRequest = undefined;
     this.page = 1;
     this.resultsScroller.scrollTo({ xOffset: 0, yOffset: 0 });
-    if (this.shelfError === '加入书架失败' || this.shelfError === '已加入书架，但无法刷新书架状态') {
+    if (this.shelfError === '加入书架失败' || this.shelfError === '移出书架失败' ||
+      this.shelfError === '书架已更新，但无法刷新状态') {
       this.shelfError = '';
     }
+  }
+
+  private cancelListRequest(): void {
+    this.listRequest?.cancel();
+    this.listRequest = undefined;
+  }
+
+  private changeQuery(value: string): void {
+    this.query = value;
+    if (!value.trim() && this.submittedQuery.length > 0) this.search();
   }
 
   private search(): void {
@@ -181,7 +238,7 @@ export struct SourceBrowsePage {
     this.changeListContext();
     const query = this.query.trim();
     this.submittedQuery = query;
-    if (query) this.run(() => adapter.search(query, 1));
+    if (query) this.run((cancellation: RequestCancellation) => adapter.search(query, 1, cancellation));
   }
 
   private submitSearch(): void {
@@ -195,7 +252,7 @@ export struct SourceBrowsePage {
     if (!adapter) return;
     this.activeCategory = categoryId;
     this.mode = '发现';
-    this.run(() => adapter.getExplore(categoryId, 1));
+    this.run((cancellation: RequestCancellation) => adapter.getExplore(categoryId, 1, cancellation));
   }
 
   private loadMore(): void {
@@ -209,18 +266,21 @@ export struct SourceBrowsePage {
     const next: number = this.page + 1;
     const category = this.activeCategory;
     const query = this.submittedQuery;
-    this.run(this.mode === '发现' ? () => adapter.getExplore(category, next) :
-      () => adapter.search(query, next), true);
+    this.run(this.mode === '发现' ? (cancellation: RequestCancellation) => adapter.getExplore(category, next, cancellation) :
+      (cancellation: RequestCancellation) => adapter.search(query, next, cancellation), true);
   }
 
-  private run(request: (id: number) => Promise<SourceMangaPage>, append: boolean = false): void {
+  private run(request: (cancellation: RequestCancellation) => Promise<SourceMangaPage>, append: boolean = false): void {
     const id = ++this.requestId;
+    this.cancelListRequest();
+    const cancellation = new RequestCancellation();
+    this.listRequest = cancellation;
     this.retryRequest = undefined;
     this.loading = true;
     this.errorMessage = '';
     const priorCount: number = Math.min(this.visibleLimit, this.visibleResults().length);
-    request(id).then((result: SourceMangaPage) => {
-      if (id !== this.requestId) return;
+    request(cancellation).then((result: SourceMangaPage) => {
+      if (id !== this.requestId || !this.open) return;
       const seen: Set<string> = new Set<string>();
       const items = append ? this.results.concat(result.items) : result.items;
       this.results = items.filter((item: SourceMangaResult): boolean => {
@@ -234,13 +294,15 @@ export struct SourceBrowsePage {
       this.loading = false;
       this.searched = this.mode === '发现' || this.submittedQuery.length > 0;
     }).catch((error: Error) => {
-      if (id !== this.requestId) return;
+      if (id !== this.requestId || !this.open) return;
       if (!append) this.results = [];
       this.hasNextPage = false;
       this.retryRequest = () => this.run(request, append);
       this.errorMessage = error.message || '无法加载书源结果';
       this.loading = false;
       this.searched = true;
+    }).finally(() => {
+      if (this.listRequest === cancellation) this.listRequest = undefined;
     });
   }
 
@@ -249,7 +311,7 @@ export struct SourceBrowsePage {
     try {
       const favorites = await this.repository.listManga(undefined, undefined, true);
       if (id !== this.shelfReadId || !this.open) return;
-      if (this.shelfError === '无法读取书架状态' || this.shelfError === '已加入书架，但无法刷新书架状态') {
+      if (this.shelfError === '无法读取书架状态' || this.shelfError === '书架已更新，但无法刷新状态') {
         this.shelfError = '';
       }
       this.favoriteIds = favorites.filter((item: MangaSummary): boolean =>
@@ -257,7 +319,7 @@ export struct SourceBrowsePage {
     } catch (_) {
       if (id === this.shelfReadId && this.open &&
         (saveGeneration === undefined || saveGeneration === this.listGeneration)) {
-        this.shelfError = saveGeneration === undefined ? '无法读取书架状态' : '已加入书架，但无法刷新书架状态';
+        this.shelfError = saveGeneration === undefined ? '无法读取书架状态' : '书架已更新，但无法刷新状态';
       }
     }
   }
@@ -271,29 +333,23 @@ export struct SourceBrowsePage {
       !this.hideInLibrary || !this.favoriteIds.includes(`${item.sourceId}:${item.remoteId}`));
   }
 
-  private addToLibrary(item: SourceMangaResult): void {
+  private toggleFavorite(item: SourceMangaResult): void {
     const id = `${item.sourceId}:${item.remoteId}`;
-    if (this.savingFavoriteIds.includes(id) || this.favoriteIds.includes(id)) return;
+    if (this.savingFavoriteIds.includes(id)) return;
+    const favorite = !this.favoriteIds.includes(id);
     const generation = this.listGeneration;
     this.savingFavoriteIds = this.savingFavoriteIds.concat([id]);
     this.shelfError = '';
-    const manga: MangaSummary = {
-      id,
-      sourceId: item.sourceId,
-      title: item.title,
-      coverUri: item.coverUri,
-      favorite: true,
-      unreadCount: 0
-    };
-    this.repository.saveManga(manga)
+    setSourceMangaFavorite(this.repository, item, favorite)
       .then(() => {
         if (!this.open) return;
-        this.favoriteIds = this.favoriteIds.concat([manga.id]);
+        const otherIds = this.favoriteIds.filter((itemId: string) => itemId !== id);
+        this.favoriteIds = favorite ? otherIds.concat([id]) : otherIds;
         return this.refreshFavorites(generation);
       })
       .catch(() => {
         if (this.open && generation === this.listGeneration) {
-          this.shelfError = '加入书架失败';
+          this.shelfError = favorite ? '加入书架失败' : '移出书架失败';
         }
       })
       .finally(() => { this.savingFavoriteIds = this.savingFavoriteIds.filter((itemId: string) => itemId !== id); });
@@ -316,13 +372,14 @@ export struct SourceBrowsePage {
     this.changeListContext();
     const adapter: SourceAdapter | undefined = this.adapter;
     if (mode !== '发现' || !adapter) return;
-    this.run(async (id: number): Promise<SourceMangaPage> => {
+    this.run(async (cancellation: RequestCancellation): Promise<SourceMangaPage> => {
       const items = await adapter.listExploreCategories();
-      if (id !== this.requestId || !this.open) return { items: [], hasNextPage: false };
+      cancellation.throwIfCancelled();
+      if (!this.open) return { items: [], hasNextPage: false };
       this.categories = items;
       if (items.length > 0) {
         this.activeCategory = items[0].id;
-        return adapter.getExplore(items[0].id, 1);
+        return adapter.getExplore(items[0].id, 1, cancellation);
       }
       if (this.supportsSearch) {
         this.supportsExplore = false;
@@ -385,7 +442,7 @@ export struct SourceBrowsePage {
           }
           .padding(2).borderRadius(24).backgroundColor(this.themeCardBg)
         } else if (this.adapterReady) {
-          Text(this.source.extensionId === 'demo-keiyoushi' ? '本地示例' : this.source.kind === 'legado' ? '图源仓库' : '内置书源')
+          Text(this.source.kind === 'legado' ? '图源规则' : '内置书源')
             .fontSize(12).fontColor(this.themeSubtext).padding({ left: 10, right: 10, top: 6, bottom: 6 })
             .borderRadius(18).backgroundColor(this.themeCardBg)
         }
@@ -420,8 +477,8 @@ export struct SourceBrowsePage {
               this.focusSearchOnMount = false;
               focusControl.requestFocus('sourceBrowseSearchInput');
             })
-            .onChange((value: string) => { this.query = value; })
-            .onSubmit(() => this.submitSearch())
+            .onChange((value: string) => this.changeQuery(value))
+            .onSubmit((_key: EnterKeyType, event: SubmitEvent) => { this.query = event.text; this.submitSearch(); })
           Button('搜索')
             .height(42).fontSize(14).backgroundColor(this.themePrimary).fontColor(this.themeOnPrimary)
             .enabled(this.adapterReady).onClick(() => this.submitSearch())
@@ -446,27 +503,8 @@ export struct SourceBrowsePage {
       }
       .width('100%').padding({ bottom: 5, left: 0, right: 0 })
       .onClick(() => this.openDetails(item))
-      Button({ type: ButtonType.Circle }) {
-        Stack() {
-          if (this.savingFavoriteIds.includes(id)) {
-            LoadingProgress().width(12).height(12).color(this.themePrimary)
-          } else {
-            SymbolGlyph(this.favoriteIds.includes(id) ? $r('sys.symbol.checkmark') : $r('sys.symbol.plus'))
-              .fontSize(12).fontColor([this.favoriteIds.includes(id) ? this.themeOnPrimary : this.themePrimary])
-          }
-        }
-        .width(20).height(20).borderRadius(10)
-        .translate({ x: 3, y: -3 })
-        .backgroundColor(this.favoriteIds.includes(id) ? this.themePrimary : '#E6' + this.themeCardBg.substring(1))
-        .border({ width: this.favoriteIds.includes(id) ? 0 : 1, color: this.themeDivider, radius: 10 })
-      }
-      .width(34).height(34).padding(0).margin({ top: 4, right: 4 })
-      .backgroundColor(Color.Transparent)
-      .accessibilityText(this.favoriteIds.includes(id) ? '已加入书架' :
-        this.savingFavoriteIds.includes(id) ? '正在加入书架' : '将' + item.title + '加入书架')
-      .accessibilitySelected(this.favoriteIds.includes(id))
-      .hitTestBehavior(HitTestMode.Block)
-      .onClick(() => this.addToLibrary(item))
+      SourceFavoriteBadge({ title: item.title, favorite: this.favoriteIds.includes(id),
+        saving: this.savingFavoriteIds.includes(id), onToggle: () => { this.toggleFavorite(item); } })
     }
     .width('100%').backgroundColor(this.themeCardBg)
     .border({ width: 1, color: this.themeDivider, radius: 10 }).clip(true)
@@ -498,7 +536,7 @@ export struct SourceBrowsePage {
             ForEach(this.visibleResults().slice(0, this.visibleLimit), (item: SourceMangaResult) => {
               GridCol({ span: 1 }) {
                 this.resultCard(item, item.sourceId + ':' + item.remoteId)
-              }
+              }.transition(this.mode === '搜索' ? searchResultMotion() : TransitionEffect.IDENTITY)
             }, (item: SourceMangaResult) => item.remoteId + ':' + (item.coverUri ?? ''))
           }
           .width('100%').alignItems(ItemAlign.Start)

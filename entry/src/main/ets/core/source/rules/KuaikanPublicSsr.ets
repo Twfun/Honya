@@ -1,3 +1,13 @@
+export const KUAIKAN_ORIGIN: string = 'https://www.kuaikanmanhua.com';
+
+export function kuaikanTopicId(address: string): string {
+  return /^https:\/\/www\.kuaikanmanhua\.com\/web\/topic\/([1-9]\d*)\/?$/.exec(address)?.[1] ?? '';
+}
+
+export function kuaikanChapterId(address: string): string {
+  return /^https:\/\/www\.kuaikanmanhua\.com\/(?:web\/comic|webs\/comic-next)\/([1-9]\d*)\/?$/.exec(address)?.[1] ?? '';
+}
+
 export interface KuaikanChapter {
   readonly id: number;
   readonly title: string;

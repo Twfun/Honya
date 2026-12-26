@@ -1,13 +1,40 @@
 import util from '@ohos.util';
+import { taskpool } from '@kit.ArkTS';
+import type { BusinessError } from '@kit.BasicServicesKit';
 import { PageDescriptor } from '../domain/Models';
 import { isManagedDownloadPath, managedDownloadUri } from '../library/LibraryRepository';
 import { readDocumentBytes, sha256Hex } from '../platform/DocumentFile';
 import { safeFileMkdir, safeFileRename, safeFileStat, safeFileUnlink, safeFileWrite } from '../platform/PlatformIo';
 import { cbzPageExtension } from './Api26ImageCache';
-import { CbzPage, MAX_CBZ_BYTES, MAX_PAGE_BYTES, MAX_PAGES, parseCbz, writeCbz } from './CbzArchive';
+import { CbzPage, MAX_CBZ_BYTES, MAX_PAGE_BYTES, MAX_PAGES, parseCbt, parseCbz, parseEpub, writeCbz } from './CbzArchive';
+
+@Concurrent
+function unpackComicArchive(file: ArrayBuffer, name: string): CbzPage[] {
+  const bytes = new Uint8Array(file);
+  if (/\.epub$/i.test(name)) return parseEpub(bytes);
+  return /\.(?:tar|cbt)$/i.test(name) ? parseCbt(bytes) : parseCbz(bytes);
+}
+
+@Concurrent
+function packDownloadedCbz(pages: CbzPage[]): ArrayBuffer {
+  return writeCbz(pages);
+}
+
+async function runArchiveTask(task: taskpool.Task): Promise<Object> {
+  try {
+    return await taskpool.execute(task);
+  } catch (error) {
+    if (error instanceof Error) throw error;
+    throw new Error((error as BusinessError)?.message || String(error));
+  }
+}
+
+export async function parseComicArchive(file: ArrayBuffer, name: string = ''): Promise<CbzPage[]> {
+  return await runArchiveTask(new taskpool.Task(unpackComicArchive, file, name)) as CbzPage[];
+}
 
 export async function readDownloadedCbz(path: string): Promise<CbzPage[]> {
-  return parseCbz(new Uint8Array(await readDocumentBytes(path, MAX_CBZ_BYTES, true)));
+  return parseComicArchive(await readDocumentBytes(path, MAX_CBZ_BYTES, true));
 }
 
 export async function writeChapterCbz(pages: PageDescriptor[],
@@ -44,7 +71,7 @@ export async function writeChapterCbz(pages: PageDescriptor[],
     if (total > MAX_CBZ_BYTES) throw new Error('漫画压缩包超过 64 MB');
     images.push({ bytes, format, name: `${String(index + 1).padStart(3, '0')}.${format}` });
   }
-  return writeCbz(images);
+  return await runArchiveTask(new taskpool.Task(packDownloadedCbz, images)) as ArrayBuffer;
 }
 
 export async function archiveDownloadedChapter(pages: PageDescriptor[], directory: string,

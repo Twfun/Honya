@@ -4,11 +4,37 @@ import { resolveUrl } from './LegadoHttp';
 import { collapseWhitespace } from './LegadoRuleSyntax';
 
 const ORIGIN: string = 'https://comicfury.com';
+const PROFILE_ADDRESS: RegExp = /^https:\/\/comicfury\.com\/comicprofile\.php\?url=([a-z0-9_-]{1,100})$/i;
 
 function comicSlug(remoteId: string): string {
-  const slug: string = /^\/comicprofile\.php\?url=([a-z0-9_-]{1,100})$/i.exec(remoteId)?.[1] ?? '';
+  const address = resolveUrl(ORIGIN, remoteId);
+  const slug: string = PROFILE_ADDRESS.exec(address)?.[1] ?? '';
   if (!slug) throw new Error('Comic Fury 作品地址无效');
   return slug;
+}
+
+interface ComicFuryProfile {
+  readonly description: string;
+  readonly genres: string[];
+}
+
+function synopsisText(node: HtmlNode): string {
+  if (node.tag === 'script' || node.tag === 'style' || node.classes().includes('description-tags')) return '';
+  if (!node.isElement()) return node.text;
+  const text = node.children.map(synopsisText).join('');
+  return ['br', 'div', 'p', 'li'].includes(node.tag) ? ' ' + text + ' ' : text;
+}
+
+export function readComicFuryProfile(document: HtmlDocument, address: string): ComicFuryProfile | undefined {
+  if (!PROFILE_ADDRESS.test(address)) return undefined;
+  const heading = document.selectAll('.profilecategory > .pchead').find(
+    (node: HtmlNode): boolean => collapseWhitespace(node.textContent()).toLowerCase() === 'webcomic description');
+  const content = heading?.parent?.children.find((node: HtmlNode): boolean => node.classes().includes('pccontent'));
+  if (!content) return { description: '', genres: [] };
+  const genres = querySelectorAll(content, '.description-tags .webcomic-profile-tag')
+    .map((node: HtmlNode): string => collapseWhitespace(node.textContent()))
+    .filter((text: string): boolean => text.length > 0);
+  return { description: collapseWhitespace(synopsisText(content)), genres: Array.from(new Set<string>(genres)) };
 }
 
 function archiveEntries(document: HtmlDocument, selector: string): HtmlNode[] {
@@ -70,7 +96,7 @@ export async function readComicFuryChapters(remoteId: string, load: (address: st
       if (seen.has(address)) throw new Error('Comic Fury 归档页重复');
       if (seen.size >= 160) throw new Error('Comic Fury 归档页数超过支持上限');
       seen.add(address);
-      const document: HtmlDocument = address === archive ? home : await load(address);
+      const document: HtmlDocument = home && address === archive ? home : await load(address);
       const entries: HtmlNode[] = archiveEntries(document, '.archive-comic');
       if (entries.length === 0) throw new Error('Comic Fury 未找到公开归档条目');
       for (const entry of entries) {

@@ -13,6 +13,26 @@
 
 export const MAX_BACKUP_FILE_BYTES: number = 64 * 1024 * 1024;
 export const MAX_DECOMPRESSED_BYTES: number = 128 * 1024 * 1024;
+export const EXPLICIT_CHAPTER_SOURCE_ORDER_FIELD: number = 1201;
+export const HISTORY_CHAPTERS_ONLY_FIELD: number = 1202;
+export const CHAPTER_RESUME_TIME_FIELD: number = 1203;
+export const CHAPTER_RESUME_SCROLL_FIELD: number = 1204;
+
+export function crc32(bytes: Uint8Array): number {
+  const table: number[] = [];
+  for (let i: number = 0; i < 256; i++) {
+    let c: number = i;
+    for (let k: number = 0; k < 8; k++) {
+      c = (c & 1) !== 0 ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+    }
+    table.push(c >>> 0);
+  }
+  let crc: number = 0xffffffff;
+  for (let i: number = 0; i < bytes.length; i++) {
+    crc = (table[(crc ^ bytes[i]) & 0xff] ^ (crc >>> 8)) >>> 0;
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
 
 export interface BackupChapter {
   url: string;
@@ -21,10 +41,12 @@ export interface BackupChapter {
   read: boolean;
   bookmark: boolean;
   lastPageRead: string;
+  resumeUpdatedAt?: string;
+  resumeScrollRatio?: number;
   dateFetch: string;
   dateUpload: string;
-  chapterNumber: number;
-  sourceOrder: string;
+  chapterNumber?: number;
+  sourceOrder?: string;
   lastModifiedAt: string;
   version: string;
   memo?: Uint8Array;
@@ -112,6 +134,8 @@ export interface MihonBackup {
   preferences: number;
   sourcePreferences: number;
   extensionStores: BackupExtensionStore[];
+  explicitChapterSourceOrder?: boolean;
+  historyChaptersOnly?: boolean;
   unknownFields: number[];
   warnings: string[];
 }
@@ -145,31 +169,36 @@ export function longToSafeNumber(value: string, fallback: number = 0): number {
 // UTF-8 (pure, so no @ohos.util.TextDecoder dependency leaks into the harness)
 // ---------------------------------------------------------------------------
 
-function appendCodePoint(out: string, cp: number): string {
-  if (cp <= 0xffff) return out + String.fromCharCode(cp);
+function codePointString(cp: number): string {
+  if (cp <= 0xffff) return String.fromCharCode(cp);
   const shifted: number = cp - 0x10000;
-  return out + String.fromCharCode(0xd800 + (shifted >> 10)) + String.fromCharCode(0xdc00 + (shifted & 0x3ff));
+  return String.fromCharCode(0xd800 + (shifted >> 10), 0xdc00 + (shifted & 0x3ff));
 }
 
 function decodeUtf8(bytes: Uint8Array, start: number, end: number): string {
-  let out: string = '';
+  const chunks: string[] = [];
+  const chars: string[] = [];
   let i: number = start;
   while (i < end) {
+    if (chars.length === 4096) {
+      chunks.push(chars.join(''));
+      chars.length = 0;
+    }
     const b0: number = bytes[i];
     if (b0 < 0x80) {
-      out += String.fromCharCode(b0);
+      chars.push(String.fromCharCode(b0));
       i++;
       continue;
     }
     if (b0 >= 0xc2 && b0 <= 0xdf && i + 1 < end && (bytes[i + 1] & 0xc0) === 0x80) {
-      out += String.fromCharCode(((b0 & 0x1f) << 6) | (bytes[i + 1] & 0x3f));
+      chars.push(String.fromCharCode(((b0 & 0x1f) << 6) | (bytes[i + 1] & 0x3f)));
       i += 2;
       continue;
     }
     if (b0 >= 0xe0 && b0 <= 0xef && i + 2 < end &&
         (bytes[i + 1] & 0xc0) === 0x80 && (bytes[i + 2] & 0xc0) === 0x80) {
       const cp: number = ((b0 & 0x0f) << 12) | ((bytes[i + 1] & 0x3f) << 6) | (bytes[i + 2] & 0x3f);
-      out = appendCodePoint(out, cp);
+      chars.push(codePointString(cp));
       i += 3;
       continue;
     }
@@ -177,14 +206,16 @@ function decodeUtf8(bytes: Uint8Array, start: number, end: number): string {
         (bytes[i + 1] & 0xc0) === 0x80 && (bytes[i + 2] & 0xc0) === 0x80 && (bytes[i + 3] & 0xc0) === 0x80) {
       const cp: number = ((b0 & 0x07) << 18) | ((bytes[i + 1] & 0x3f) << 12) |
         ((bytes[i + 2] & 0x3f) << 6) | (bytes[i + 3] & 0x3f);
-      out = appendCodePoint(out, cp);
+      chars.push(codePointString(cp));
       i += 4;
       continue;
     }
-    out = appendCodePoint(out, 0xfffd);
+    chars.push('\ufffd');
     i++;
   }
-  return out;
+  if (chunks.length === 0) return chars.join('');
+  chunks.push(chars.join(''));
+  return chunks.join('');
 }
 
 // ---------------------------------------------------------------------------
@@ -211,6 +242,11 @@ function unsignedLeToDecimal(le: number[]): string {
 
 /** Assemble up to 10 varint bytes into a signed 64-bit two's-complement decimal string. */
 function varintBytesToDecimal(raw: number[]): string {
+  if (raw.length <= 7) {
+    let value = 0;
+    for (let i = raw.length - 1; i >= 0; i--) value = value * 128 + (raw[i] & 0x7f);
+    return String(value);
+  }
   const le: number[] = [0, 0, 0, 0, 0, 0, 0, 0];
   for (let i: number = 0; i < raw.length; i++) {
     const group: number = raw[i] & 0x7f;
@@ -290,14 +326,16 @@ export class ProtoReader {
   }
 
   readSmallVarint(): number {
-    const raw: number[] = this.readVarintRaw();
     let value: number = 0;
     let factor: number = 1;
-    for (let i: number = 0; i < raw.length; i++) {
-      value += (raw[i] & 0x7f) * factor;
+    for (let i = 0; i < 10; i++) {
+      if (this.pos >= this.end) throw new Error('备份 protobuf 数据被截断：varint 不完整');
+      const byte = this.bytes[this.pos++];
+      value += (byte & 0x7f) * factor;
+      if ((byte & 0x80) === 0) return value;
       factor *= 128;
     }
-    return value;
+    throw new Error('备份 protobuf 数据损坏：varint 超过 10 字节');
   }
 
   readLong(): string { return varintBytesToDecimal(this.readVarintRaw()); }
@@ -336,9 +374,7 @@ export class ProtoReader {
 
   readBytes(): Uint8Array {
     const range: number[] = this.readLengthRange();
-    const out: Uint8Array = new Uint8Array(range[1] - range[0]);
-    for (let i: number = range[0]; i < range[1]; i++) out[i - range[0]] = this.bytes[i];
-    return out;
+    return this.bytes.slice(range[0], range[1]);
   }
 
   subReader(): ProtoReader {
@@ -394,8 +430,8 @@ function readPackedLongs(reader: ProtoReader, out: string[]): void {
 function decodeChapter(reader: ProtoReader, notes: ParseNotes): BackupChapter {
   const chapter: BackupChapter = {
     url: '', name: '', scanlator: undefined, read: false, bookmark: false,
-    lastPageRead: '0', dateFetch: '0', dateUpload: '0', chapterNumber: 0,
-    sourceOrder: '0', lastModifiedAt: '0', version: '0', memo: undefined
+    lastPageRead: '0', dateFetch: '0', dateUpload: '0',
+    lastModifiedAt: '0', version: '0', memo: undefined
   };
   while (!reader.eof()) {
     const tag: number = reader.readTag();
@@ -414,6 +450,8 @@ function decodeChapter(reader: ProtoReader, notes: ParseNotes): BackupChapter {
     else if (field === 11 && wire === WIRE_VARINT) chapter.lastModifiedAt = reader.readLong();
     else if (field === 12 && wire === WIRE_VARINT) chapter.version = reader.readLong();
     else if (field === 13 && wire === WIRE_LENGTH) chapter.memo = reader.readBytes();
+    else if (field === CHAPTER_RESUME_TIME_FIELD && wire === WIRE_VARINT) chapter.resumeUpdatedAt = reader.readLong();
+    else if (field === CHAPTER_RESUME_SCROLL_FIELD && wire === WIRE_FIXED32) chapter.resumeScrollRatio = reader.readFloat();
     else { noteUnknown(notes, field, '章节'); reader.skip(wire); }
   }
   return chapter;
@@ -433,6 +471,14 @@ function decodeHistory(reader: ProtoReader, notes: ParseNotes): BackupHistory {
   return history;
 }
 
+function readTrackingFloat(reader: ProtoReader, notes: ParseNotes): number {
+  const value = reader.readFloat();
+  if (Number.isFinite(value)) return value;
+  const warning = '备份中的进度记录含非有限的阅读进度或评分，已忽略异常数值';
+  if (notes.warnings.length < 24 && !notes.warnings.includes(warning)) notes.warnings.push(warning);
+  return 0;
+}
+
 function decodeTracking(reader: ProtoReader, notes: ParseNotes): BackupTracking {
   const tracking: BackupTracking = {
     syncId: 0, libraryId: '0', mediaIdInt: 0, trackingUrl: '', title: '',
@@ -448,9 +494,9 @@ function decodeTracking(reader: ProtoReader, notes: ParseNotes): BackupTracking 
     else if (field === 3 && wire === WIRE_VARINT) tracking.mediaIdInt = reader.readInt();
     else if (field === 4 && wire === WIRE_LENGTH) tracking.trackingUrl = reader.readString();
     else if (field === 5 && wire === WIRE_LENGTH) tracking.title = reader.readString();
-    else if (field === 6 && wire === WIRE_FIXED32) tracking.lastChapterRead = reader.readFloat();
+    else if (field === 6 && wire === WIRE_FIXED32) tracking.lastChapterRead = readTrackingFloat(reader, notes);
     else if (field === 7 && wire === WIRE_VARINT) tracking.totalChapters = reader.readInt();
-    else if (field === 8 && wire === WIRE_FIXED32) tracking.score = reader.readFloat();
+    else if (field === 8 && wire === WIRE_FIXED32) tracking.score = readTrackingFloat(reader, notes);
     else if (field === 9 && wire === WIRE_VARINT) tracking.status = reader.readInt();
     else if (field === 10 && wire === WIRE_VARINT) tracking.startedReadingDate = reader.readLong();
     else if (field === 11 && wire === WIRE_VARINT) tracking.finishedReadingDate = reader.readLong();
@@ -461,8 +507,8 @@ function decodeTracking(reader: ProtoReader, notes: ParseNotes): BackupTracking 
   return tracking;
 }
 
-function decodeManga(reader: ProtoReader, notes: ParseNotes): BackupManga {
-  const manga: BackupManga = {
+function newBackupManga(): BackupManga {
+  return {
     source: '0', url: '', title: '', artist: undefined, author: undefined,
     description: undefined, genre: [], status: 0, thumbnailUrl: undefined,
     dateAdded: '0', viewer: 0, chapters: [], categories: [], tracking: [],
@@ -470,49 +516,49 @@ function decodeManga(reader: ProtoReader, notes: ParseNotes): BackupManga {
     updateStrategy: 0, lastModifiedAt: '0', favoriteModifiedAt: undefined,
     excludedScanlators: [], version: '0', notes: '', initialized: false, memo: undefined
   };
-  while (!reader.eof()) {
-    const tag: number = reader.readTag();
-    const field: number = fieldNumber(tag);
-    const wire: number = wireType(tag);
-    if (field === 1 && wire === WIRE_VARINT) manga.source = reader.readLong();
-    else if (field === 2 && wire === WIRE_LENGTH) manga.url = reader.readString();
-    else if (field === 3 && wire === WIRE_LENGTH) manga.title = reader.readString();
-    else if (field === 4 && wire === WIRE_LENGTH) manga.artist = reader.readString();
-    else if (field === 5 && wire === WIRE_LENGTH) manga.author = reader.readString();
-    else if (field === 6 && wire === WIRE_LENGTH) manga.description = reader.readString();
-    else if (field === 7 && wire === WIRE_LENGTH) manga.genre.push(reader.readString());
-    else if (field === 8 && wire === WIRE_VARINT) manga.status = reader.readInt();
-    else if (field === 9 && wire === WIRE_LENGTH) manga.thumbnailUrl = reader.readString();
-    else if (field === 13 && wire === WIRE_VARINT) manga.dateAdded = reader.readLong();
-    else if (field === 14 && wire === WIRE_VARINT) {
-      const viewer: number = reader.readSmallVarint();
-      manga.viewer = viewer <= 2147483647 ? viewer : 0;
-    }
-    else if (field === 16 && wire === WIRE_LENGTH) manga.chapters.push(decodeChapter(reader.subReader(), notes));
-    else if (field === 17 && wire === WIRE_LENGTH) readPackedLongs(reader, manga.categories);
-    else if (field === 17 && wire === WIRE_VARINT) manga.categories.push(reader.readLong());
-    else if (field === 18 && wire === WIRE_LENGTH) manga.tracking.push(decodeTracking(reader.subReader(), notes));
-    else if (field === 100 && wire === WIRE_VARINT) manga.favorite = reader.readBool();
-    else if (field === 101 && wire === WIRE_VARINT) {
-      const flags: number = reader.readSmallVarint();
-      manga.chapterFlags = flags <= 2147483647 ? flags : 0;
-    }
-    else if (field === 103 && wire === WIRE_VARINT) {
-      const flags: number = reader.readSmallVarint();
-      manga.viewerFlags = flags <= 2147483647 ? flags : 0;
-    }
-    else if (field === 104 && wire === WIRE_LENGTH) manga.history.push(decodeHistory(reader.subReader(), notes));
-    else if (field === 105 && wire === WIRE_VARINT) manga.updateStrategy = reader.readInt();
-    else if (field === 106 && wire === WIRE_VARINT) manga.lastModifiedAt = reader.readLong();
-    else if (field === 107 && wire === WIRE_VARINT) manga.favoriteModifiedAt = reader.readLong();
-    else if (field === 108 && wire === WIRE_LENGTH) manga.excludedScanlators.push(reader.readString());
-    else if (field === 109 && wire === WIRE_VARINT) manga.version = reader.readLong();
-    else if (field === 110 && wire === WIRE_LENGTH) manga.notes = reader.readString();
-    else if (field === 111 && wire === WIRE_VARINT) manga.initialized = reader.readBool();
-    else if (field === 112 && wire === WIRE_LENGTH) manga.memo = reader.readBytes();
-    else { noteUnknown(notes, field, '漫画'); reader.skip(wire); }
+}
+
+function decodeMangaField(reader: ProtoReader, notes: ParseNotes, manga: BackupManga): void {
+  const tag: number = reader.readTag();
+  const field: number = fieldNumber(tag);
+  const wire: number = wireType(tag);
+  if (field === 1 && wire === WIRE_VARINT) manga.source = reader.readLong();
+  else if (field === 2 && wire === WIRE_LENGTH) manga.url = reader.readString();
+  else if (field === 3 && wire === WIRE_LENGTH) manga.title = reader.readString();
+  else if (field === 4 && wire === WIRE_LENGTH) manga.artist = reader.readString();
+  else if (field === 5 && wire === WIRE_LENGTH) manga.author = reader.readString();
+  else if (field === 6 && wire === WIRE_LENGTH) manga.description = reader.readString();
+  else if (field === 7 && wire === WIRE_LENGTH) manga.genre.push(reader.readString());
+  else if (field === 8 && wire === WIRE_VARINT) manga.status = reader.readInt();
+  else if (field === 9 && wire === WIRE_LENGTH) manga.thumbnailUrl = reader.readString();
+  else if (field === 13 && wire === WIRE_VARINT) manga.dateAdded = reader.readLong();
+  else if (field === 14 && wire === WIRE_VARINT) {
+    const viewer: number = reader.readSmallVarint();
+    manga.viewer = viewer <= 2147483647 ? viewer : 0;
   }
-  return manga;
+  else if (field === 16 && wire === WIRE_LENGTH) manga.chapters.push(decodeChapter(reader.subReader(), notes));
+  else if (field === 17 && wire === WIRE_LENGTH) readPackedLongs(reader, manga.categories);
+  else if (field === 17 && wire === WIRE_VARINT) manga.categories.push(reader.readLong());
+  else if (field === 18 && wire === WIRE_LENGTH) manga.tracking.push(decodeTracking(reader.subReader(), notes));
+  else if (field === 100 && wire === WIRE_VARINT) manga.favorite = reader.readBool();
+  else if (field === 101 && wire === WIRE_VARINT) {
+    const flags: number = reader.readSmallVarint();
+    manga.chapterFlags = flags <= 2147483647 ? flags : 0;
+  }
+  else if (field === 103 && wire === WIRE_VARINT) {
+    const flags: number = reader.readSmallVarint();
+    manga.viewerFlags = flags <= 2147483647 ? flags : 0;
+  }
+  else if (field === 104 && wire === WIRE_LENGTH) manga.history.push(decodeHistory(reader.subReader(), notes));
+  else if (field === 105 && wire === WIRE_VARINT) manga.updateStrategy = reader.readInt();
+  else if (field === 106 && wire === WIRE_VARINT) manga.lastModifiedAt = reader.readLong();
+  else if (field === 107 && wire === WIRE_VARINT) manga.favoriteModifiedAt = reader.readLong();
+  else if (field === 108 && wire === WIRE_LENGTH) manga.excludedScanlators.push(reader.readString());
+  else if (field === 109 && wire === WIRE_VARINT) manga.version = reader.readLong();
+  else if (field === 110 && wire === WIRE_LENGTH) manga.notes = reader.readString();
+  else if (field === 111 && wire === WIRE_VARINT) manga.initialized = reader.readBool();
+  else if (field === 112 && wire === WIRE_LENGTH) manga.memo = reader.readBytes();
+  else { noteUnknown(notes, field, '漫画'); reader.skip(wire); }
 }
 
 function decodeCategory(reader: ProtoReader, notes: ParseNotes): BackupCategory {
@@ -565,36 +611,68 @@ function decodeExtensionStore(reader: ProtoReader, notes: ParseNotes): BackupExt
   return store;
 }
 
-function decodeBackupMessage(bytes: Uint8Array, notes: ParseNotes): MihonBackup {
-  const backup: MihonBackup = {
+class BackupMessageReader {
+  private readonly reader: ProtoReader;
+  private readonly notes: ParseNotes = { unknownFields: [], warnings: [] };
+  private mangaReader?: ProtoReader;
+  private manga?: BackupManga;
+  private readonly backup: MihonBackup = {
     manga: [], categories: [], sources: [], preferences: 0,
     sourcePreferences: 0, extensionStores: [], unknownFields: [], warnings: []
   };
-  const reader: ProtoReader = new ProtoReader(bytes, 0, bytes.length);
-  while (!reader.eof()) {
+
+  constructor(bytes: Uint8Array) {
+    this.reader = new ProtoReader(bytes, 0, bytes.length);
+  }
+
+  readNext(): boolean {
+    if (this.mangaReader && this.manga && !this.mangaReader.eof()) {
+      decodeMangaField(this.mangaReader, this.notes, this.manga);
+      return true;
+    }
+    const reader = this.reader;
+    if (reader.eof()) return false;
+    const backup = this.backup;
+    const notes = this.notes;
     const tag: number = reader.readTag();
     const field: number = fieldNumber(tag);
     const wire: number = wireType(tag);
-    if (field === 1 && wire === WIRE_LENGTH) backup.manga.push(decodeManga(reader.subReader(), notes));
+    if (field === 1 && wire === WIRE_LENGTH) {
+      this.mangaReader = reader.subReader();
+      this.manga = newBackupManga();
+      backup.manga.push(this.manga);
+    }
     else if (field === 2 && wire === WIRE_LENGTH) backup.categories.push(decodeCategory(reader.subReader(), notes));
     else if (field === 101 && wire === WIRE_LENGTH) backup.sources.push(decodeSource(reader.subReader(), notes));
     else if (field === 104 && wire === WIRE_LENGTH) { reader.readLengthRange(); backup.preferences++; }
     else if (field === 105 && wire === WIRE_LENGTH) { reader.readLengthRange(); backup.sourcePreferences++; }
     else if (field === 106 && wire === WIRE_LENGTH) backup.extensionStores.push(decodeExtensionStore(reader.subReader(), notes));
+    else if (field === EXPLICIT_CHAPTER_SOURCE_ORDER_FIELD && wire === WIRE_VARINT) {
+      backup.explicitChapterSourceOrder = reader.readBool();
+    }
+    else if (field === HISTORY_CHAPTERS_ONLY_FIELD && wire === WIRE_VARINT) {
+      backup.historyChaptersOnly = reader.readBool();
+    }
     else { noteUnknown(notes, field, '备份根'); reader.skip(wire); }
+    return true;
   }
-  backup.unknownFields = notes.unknownFields;
-  backup.warnings = notes.warnings;
-  if (backup.preferences > 0) {
-    backup.warnings.push(`备份含 ${backup.preferences} 项应用设置，出于安全未导入（不恢复登录令牌与未验证配置）`);
+
+  result(): MihonBackup {
+    const backup = this.backup;
+    const notes = this.notes;
+    backup.unknownFields = notes.unknownFields;
+    backup.warnings = notes.warnings;
+    if (backup.preferences > 0) {
+      backup.warnings.push(`备份含 ${backup.preferences} 项应用设置，出于安全未导入（不恢复登录令牌与未验证配置）`);
+    }
+    if (backup.sourcePreferences > 0) {
+      backup.warnings.push(`备份含 ${backup.sourcePreferences} 组来源设置，出于安全未导入`);
+    }
+    if (backup.extensionStores.length > 0) {
+      backup.warnings.push(`备份含 ${backup.extensionStores.length} 个扩展仓库地址，未自动执行或安装`);
+    }
+    return backup;
   }
-  if (backup.sourcePreferences > 0) {
-    backup.warnings.push(`备份含 ${backup.sourcePreferences} 组来源设置，出于安全未导入`);
-  }
-  if (backup.extensionStores.length > 0) {
-    backup.warnings.push(`备份含 ${backup.extensionStores.length} 个扩展仓库地址，未自动执行或安装`);
-  }
-  return backup;
 }
 
 // ---------------------------------------------------------------------------
@@ -663,8 +741,8 @@ class ByteWriter {
     if (needed <= this.buffer.length) return;
     let capacity: number = this.buffer.length * 2;
     while (capacity < needed) capacity *= 2;
-    const next: Uint8Array = new Uint8Array(capacity);
-    for (let i: number = 0; i < this.length; i++) next[i] = this.buffer[i];
+    const next: Uint8Array = new Uint8Array(Math.min(capacity, this.maxBytes));
+    next.set(this.buffer.subarray(0, this.length));
     this.buffer = next;
   }
 
@@ -675,7 +753,8 @@ class ByteWriter {
 
   writeBytes(bytes: Uint8Array, start: number, count: number): void {
     this.ensure(count);
-    for (let i: number = 0; i < count; i++) this.buffer[this.length++] = bytes[start + i];
+    this.buffer.set(bytes.subarray(start, start + count), this.length);
+    this.length += count;
   }
 
   /** LZ77 back-reference copy (byte by byte, so overlapping distances are correct). */
@@ -691,9 +770,7 @@ class ByteWriter {
   getLength(): number { return this.length; }
 
   toUint8Array(): Uint8Array {
-    const out: Uint8Array = new Uint8Array(this.length);
-    for (let i: number = 0; i < this.length; i++) out[i] = this.buffer[i];
-    return out;
+    return this.length === this.buffer.length ? this.buffer : this.buffer.slice(0, this.length);
   }
 }
 
@@ -848,20 +925,27 @@ export function inflateGzipMember(bytes: Uint8Array, maxBytes: number = MAX_DECO
   if ((flags & 0x02) !== 0) pos += 2;
   const trailerStart: number = bytes.length - 8;
   if (pos > trailerStart) throw new Error('gzip 头部声明的可选字段越界');
+  const expectedCrc: number = (bytes[trailerStart] | (bytes[trailerStart + 1] << 8) |
+    (bytes[trailerStart + 2] << 16) | (bytes[trailerStart + 3] << 24)) >>> 0;
   const isize: number = (bytes[trailerStart + 4] | (bytes[trailerStart + 5] << 8) |
     (bytes[trailerStart + 6] << 16) | (bytes[trailerStart + 7] << 24)) >>> 0;
   const reader: BitReader = new BitReader(bytes, pos, trailerStart);
   const writer: ByteWriter = new ByteWriter(Math.min(isize > 0 ? isize : 65536, maxBytes), maxBytes);
   inflateRaw(reader, writer);
   const output: Uint8Array = writer.toUint8Array();
-  if (isize !== 0 && (output.length >>> 0) !== isize && output.length < 0x100000000) {
+  if (output.length !== isize) {
     throw new Error(`gzip 解压长度不一致：ISIZE=${isize}，实际=${output.length}`);
   }
+  if (crc32(output) !== expectedCrc) throw new Error('gzip 完整性检查失败：CRC32 校验不匹配');
   return output;
 }
 
-/** Decode a possibly gzip-wrapped Mihon backup. Throws Error with a user-readable message. */
-export function decodeBackup(bytes: Uint8Array): DecodeResult {
+export interface BackupPayload {
+  protobuf: Uint8Array;
+  diagnostics: DecodeDiagnostics;
+}
+
+export function unpackBackup(bytes: Uint8Array): BackupPayload {
   if (bytes.length > MAX_BACKUP_FILE_BYTES) {
     throw new Error(`备份文件超过安全上限 ${MAX_BACKUP_FILE_BYTES} 字节，已拒绝`);
   }
@@ -878,22 +962,43 @@ export function decodeBackup(bytes: Uint8Array): DecodeResult {
   const protobuf: Uint8Array = wasGzip ? inflateGzipMember(bytes) : bytes;
   if (protobuf.length === 0) throw new Error('备份 protobuf 内容为空');
 
-  const notes: ParseNotes = { unknownFields: [], warnings: [] };
-  let backup: MihonBackup = {
-    manga: [], categories: [], sources: [], preferences: 0,
-    sourcePreferences: 0, extensionStores: [], unknownFields: [], warnings: []
-  };
-  try {
-    backup = decodeBackupMessage(protobuf, notes);
-  } catch (error) {
-    throw new Error(`备份 protobuf 解析失败：${error instanceof Error ? error.message : String(error)}`);
-  }
   const diagnostics: DecodeDiagnostics = {
     fileBytes: bytes.length,
     decompressedBytes: protobuf.length,
     wasGzip: wasGzip,
     protobufBytes: protobuf.length
   };
-  const result: DecodeResult = { backup: backup, diagnostics: diagnostics };
-  return result;
+  return { protobuf: protobuf, diagnostics: diagnostics };
+}
+
+function parseError(error: Object): Error {
+  return new Error(`备份 protobuf 解析失败：${error instanceof Error ? error.message : String(error)}`);
+}
+
+/** Decode a possibly gzip-wrapped Mihon backup. Throws Error with a user-readable message. */
+export function decodeBackup(bytes: Uint8Array): DecodeResult {
+  const payload = unpackBackup(bytes);
+  const reader = new BackupMessageReader(payload.protobuf);
+  try {
+    while (reader.readNext()) {}
+    return { backup: reader.result(), diagnostics: payload.diagnostics };
+  } catch (error) {
+    throw parseError(error);
+  }
+}
+
+export async function parseBackupInSlices(protobuf: Uint8Array, diagnostics: DecodeDiagnostics): Promise<DecodeResult> {
+  const reader = new BackupMessageReader(protobuf);
+  let fields = 0;
+  let deadline = Date.now() + 6;
+  try {
+    while (reader.readNext()) {
+      if (++fields % 16 !== 0 || Date.now() < deadline) continue;
+      await new Promise<void>((resolve: () => void) => setTimeout(resolve, 0));
+      deadline = Date.now() + 6;
+    }
+    return { backup: reader.result(), diagnostics: diagnostics };
+  } catch (error) {
+    throw parseError(error);
+  }
 }

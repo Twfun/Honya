@@ -1,6 +1,16 @@
 import fs from '@ohos.file.fs';
 import { image } from '@kit.ImageKit';
 
+interface CroppedReaderImage {
+  readonly pixelMap: image.PixelMap;
+  readonly region: image.Region;
+}
+
+function cropPreviewSize(size: image.Size): image.Size {
+  const ratio = Math.min(1, 4096 / Math.max(size.width, size.height), Math.sqrt(4194304 / (size.width * size.height)));
+  return { width: Math.max(1, Math.floor(size.width * ratio)), height: Math.max(1, Math.floor(size.height * ratio)) };
+}
+
 function borderLength(pixels: Uint8Array, width: number, height: number, vertical: boolean, reverse: boolean): number {
   const length = vertical ? width : height;
   const cross = vertical ? height : width;
@@ -24,7 +34,7 @@ function borderLength(pixels: Uint8Array, width: number, height: number, vertica
   return border > 1 && border < length / 4 ? border - 1 : 0;
 }
 
-export async function cropReaderBorders(uri: string): Promise<image.PixelMap | undefined> {
+export async function cropReaderBorders(uri: string): Promise<CroppedReaderImage | undefined> {
   if (!uri.startsWith('file://')) return undefined;
   try {
     const file = await fs.open(uri, fs.OpenMode.READ_ONLY);
@@ -53,13 +63,30 @@ export async function cropReaderBorders(uri: string): Promise<image.PixelMap | u
         const bottom = Math.floor(borderLength(pixels, width, height, false, true) * info.size.height / height);
         if (left + right + top + bottom === 0) return undefined;
         const size: image.Size = { width: info.size.width - left - right, height: info.size.height - top - bottom };
-        const ratio = Math.min(1, 4096 / Math.max(size.width, size.height),
-          Math.sqrt(4194304 / (size.width * size.height)));
-        return await source.createPixelMap({
-          desiredRegion: { x: left, y: top, size },
-          desiredSize: { width: Math.max(1, Math.floor(size.width * ratio)), height: Math.max(1, Math.floor(size.height * ratio)) },
-          cropAndScaleStrategy: image.CropAndScaleStrategy.CROP_FIRST
-        });
+        const region: image.Region = { x: left, y: top, size };
+        try {
+          const pixelMap = await source.createPixelMap({
+            desiredRegion: region,
+            desiredSize: cropPreviewSize(size),
+            cropAndScaleStrategy: image.CropAndScaleStrategy.CROP_FIRST
+          });
+          return { pixelMap, region };
+        } catch (_) {
+          const pixelMap = await source.createPixelMap({ desiredSize: cropPreviewSize(info.size), editable: true });
+          try {
+            const scaled = (await pixelMap.getImageInfo()).size;
+            const x = Math.floor(left * scaled.width / info.size.width);
+            const y = Math.floor(top * scaled.height / info.size.height);
+            await pixelMap.applyCrop({ x, y, size: {
+              width: scaled.width - x - Math.floor(right * scaled.width / info.size.width),
+              height: scaled.height - y - Math.floor(bottom * scaled.height / info.size.height)
+            } });
+            return { pixelMap, region };
+          } catch (_) {
+            await pixelMap.release();
+            return undefined;
+          }
+        }
       } finally {
         await source.release();
       }

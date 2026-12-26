@@ -17,9 +17,17 @@ export interface StoredLegadoSource {
 
 export interface LegadoRuleStore {
   get(sourceId: string): Promise<LegadoComicSource | undefined>;
+  getActiveRule?(sourceId: string): Promise<ActiveLegadoRule | undefined>;
   list(): Promise<StoredLegadoSource[]>;
   save(record: StoredLegadoSource): Promise<void>;
   remove(sourceId: string): Promise<void>;
+}
+
+export interface ActiveLegadoRule {
+  readonly rule: LegadoComicSource;
+  readonly formerOrigins: string[];
+  readonly enabled: boolean;
+  readonly revision: string;
 }
 
 export class InMemoryLegadoRuleStore implements LegadoRuleStore {

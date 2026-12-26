@@ -1,14 +1,15 @@
-import { BusinessError } from '@kit.BasicServicesKit';
+import { batteryInfo, BusinessError } from '@kit.BasicServicesKit';
 import { notificationManager } from '@kit.NotificationKit';
 import { Context, common } from '@kit.AbilityKit';
 import preferences from '@ohos.data.preferences';
+import { PreferenceStore } from '../platform/PreferenceStore';
 import connection from '@ohos.net.connection';
 import { LibraryRepository } from '../library/LibraryRepository';
 import { LibraryCategory } from '../domain/Models';
 import { libraryRuntime } from './LibraryRuntime';
 import { downloadRuntime } from '../reader/DownloadRuntime';
 import { DownloadNamingOptions } from '../reader/DownloadNaming';
-import { AutoDownloadScope, libraryUpdateNotificationText, LibraryUpdateOutcome, LibraryUpdateRuntime } from './LibraryUpdateRuntime';
+import { AutoDownloadScope, libraryUpdateNotificationText, LibraryUpdateOptions, LibraryUpdateOutcome, LibraryUpdateRuntime } from './LibraryUpdateRuntime';
 
 const HIDE_EXCLUDED_SCANLATORS: string = 'hideExcludedScanlators';
 const AUTO_DOWNLOAD_NEW_CHAPTERS: string = 'autoDownloadNewChapters';
@@ -41,6 +42,8 @@ const INCOGNITO_MODE: string = 'incognito_mode';
 const TOTAL_READ_DURATION_MS: string = 'total_read_duration_ms';
 const LIBRARY_UPDATE_NOTIFICATION_ID: number = 1042;
 const LIBRARY_UPDATE_NOTIFICATION_LABEL: string = 'library-chapter-updates';
+export const LIBRARY_UPDATE_DEVICE_OPTIONS: string[] = ['仅在连接 Wi-Fi 时', '充电时'];
+export const LIBRARY_UPDATE_SKIP_OPTIONS: string[] = ['跳过有未读章节的作品', '跳过未开始阅读的作品', '跳过已完结作品'];
 
 export function isDefaultNetworkWifi(allowEthernet: boolean = false): boolean {
   try {
@@ -62,6 +65,7 @@ class UpdatesPreferences {
   private parallelPages: number = 5;
   private incognito: boolean = false;
   private notificationWork: Promise<void> = Promise.resolve();
+  private readDurationWork: Promise<void> = Promise.resolve();
 
   configure(context: Context): void {
     this.context = context;
@@ -77,6 +81,7 @@ class UpdatesPreferences {
         ? pages : 5;
       AppStorage.setOrCreate('pref_showUpdatesCountBadge', store.getSync('showUpdatesCountBadge', false) === true);
       AppStorage.setOrCreate('pref_hideMissingChapters', store.getSync('hideMissingChapters', false) === true);
+      AppStorage.setOrCreate('pref_categorizedDisplaySettings', store.getSync('categorizedDisplaySettings', true) === true);
       const startSwipe = store.getSync('chapterSwipeStartAction', '标为已读/未读');
       const endSwipe = store.getSync('chapterSwipeEndAction', '切换书签');
       AppStorage.setOrCreate('pref_chapterSwipeStartAction', typeof startSwipe === 'string' ? startSwipe : '标为已读/未读');
@@ -120,11 +125,15 @@ class UpdatesPreferences {
     if (!Number.isFinite(deltaMs) || deltaMs <= 0) return;
     const clamped = Math.min(Math.floor(deltaMs), 12 * 3600 * 1000);
     if (clamped <= 0) return;
-    const store = await this.store();
-    const current = await store.get(TOTAL_READ_DURATION_MS, 0);
-    const prev = typeof current === 'number' && Number.isFinite(current) && current > 0 ? Math.floor(current) : 0;
-    await store.put(TOTAL_READ_DURATION_MS, prev + clamped);
-    await store.flush();
+    const operation = this.readDurationWork.then(async (): Promise<void> => {
+      const store = await this.store();
+      const current = await store.get(TOTAL_READ_DURATION_MS, 0);
+      const prev = typeof current === 'number' && Number.isFinite(current) && current > 0 ? Math.floor(current) : 0;
+      await store.put(TOTAL_READ_DURATION_MS, prev + clamped);
+      await store.flush();
+    });
+    this.readDurationWork = operation.catch(() => {});
+    await operation;
   }
 
   wifiOnlyDownloads(): boolean { return this.wifiOnly; }
@@ -214,10 +223,10 @@ class UpdatesPreferences {
     downloadRuntime.setParallelLimits(this.parallelSources, this.parallelPages);
   }
 
-  private async store(): Promise<preferences.Preferences> {
+  private async store(): Promise<PreferenceStore> {
     const context = this.context;
     if (!context) throw new Error('更新页设置尚未初始化');
-    return preferences.getPreferences(context, { name: 'updates' });
+    return PreferenceStore.open(context, 'updates');
   }
 
   async getUpdateMangaTitles(): Promise<boolean> {
@@ -259,10 +268,14 @@ class UpdatesPreferences {
     return await (await this.store()).get(HIDE_NOTIFICATION_CONTENT, false) === true;
   }
 
-  isNotificationEnabled(): Promise<boolean> { return notificationManager.isNotificationEnabled(); }
+  async isNotificationEnabled(): Promise<boolean> {
+    try { return await notificationManager.isNotificationEnabled(); }
+    catch (error) { throw error instanceof Error ? error : new Error('无法读取通知状态'); }
+  }
 
   async openNotificationSettings(context: common.UIAbilityContext): Promise<void> {
-    await notificationManager.openNotificationSettingsWithResult(context);
+    try { await notificationManager.openNotificationSettingsWithResult(context); }
+    catch (error) { throw error instanceof Error ? error : new Error('无法打开通知设置'); }
   }
 
   async setHideNotificationContent(hidden: boolean): Promise<void> {
@@ -352,7 +365,7 @@ class UpdatesPreferences {
     return ids.filter((id: string): boolean => current.has(id));
   }
 
-  private async repairDownloadCategoryPreference(store: preferences.Preferences, key: string, value: string): Promise<void> {
+  private async repairDownloadCategoryPreference(store: PreferenceStore, key: string, value: string): Promise<void> {
     try {
       await store.put(key, value);
       await store.flush();
@@ -420,6 +433,36 @@ class UpdatesPreferences {
     AppStorage.setOrCreate(`pref_${key}`, value);
   }
 
+  private async readLibraryRestrictions(key: string, choices: string[], fallback: string[]): Promise<string[]> {
+    try {
+      const selected = JSON.parse(await this.getCustomPreference<string>(key, JSON.stringify(fallback))) as string[];
+      return Array.isArray(selected) ? choices.filter((choice: string): boolean => selected.includes(choice)) : fallback;
+    } catch (_) {
+      return fallback;
+    }
+  }
+
+  async getLibraryDeviceRestrictions(): Promise<string[]> {
+    return this.readLibraryRestrictions('libraryDeviceRestrictions', LIBRARY_UPDATE_DEVICE_OPTIONS,
+      [LIBRARY_UPDATE_DEVICE_OPTIONS[0]]);
+  }
+
+  async getLibrarySmartRestrictions(): Promise<string[]> {
+    return this.readLibraryRestrictions('librarySmartRestrictions', LIBRARY_UPDATE_SKIP_OPTIONS, []);
+  }
+
+  async automaticLibraryUpdateAllowed(): Promise<boolean> {
+    const restrictions = await this.getLibraryDeviceRestrictions();
+    if (restrictions.includes(LIBRARY_UPDATE_DEVICE_OPTIONS[0]) && !isDefaultNetworkWifi()) return false;
+    if (!restrictions.includes(LIBRARY_UPDATE_DEVICE_OPTIONS[1])) return true;
+    try {
+      const status = batteryInfo.chargingStatus;
+      return status === batteryInfo.BatteryChargeState.ENABLE || status === batteryInfo.BatteryChargeState.FULL;
+    } catch (_) {
+      return false;
+    }
+  }
+
   async getLibraryUpdateCategories(): Promise<AutoDownloadScope> {
     try {
       const store = await this.store();
@@ -447,7 +490,16 @@ export const updatesPreferences: UpdatesPreferences = new UpdatesPreferences();
 export async function createLibraryUpdater(repository: LibraryRepository): Promise<LibraryUpdateRuntime> {
   const enabled = await updatesPreferences.getAutoDownloadNewChapters().catch(() => false);
   const scope = enabled ? await updatesPreferences.getAutoDownloadScope().catch(() => undefined) : undefined;
+  const restrictions = await updatesPreferences.getLibrarySmartRestrictions();
+  const options: LibraryUpdateOptions = {
+    categories: await updatesPreferences.getLibraryUpdateCategories(),
+    skipUnread: restrictions.includes(LIBRARY_UPDATE_SKIP_OPTIONS[0]),
+    skipNotStarted: restrictions.includes(LIBRARY_UPDATE_SKIP_OPTIONS[1]),
+    skipCompleted: restrictions.includes(LIBRARY_UPDATE_SKIP_OPTIONS[2]),
+    refreshMetadata: await updatesPreferences.getCustomPreference<boolean>('autoUpdateMetadata', false),
+    updateTitles: await updatesPreferences.getUpdateMangaTitles().catch(() => false)
+  };
   return new LibraryUpdateRuntime(repository, 3, enabled && scope
-    ? (title, chapter) => downloadRuntime.enqueueChapter(title, chapter) : undefined,
-    (outcomes) => updatesPreferences.publishLibraryUpdates(outcomes), scope);
+    ? (title, chapter) => downloadRuntime.enqueueChapter(title, chapter, 'automatic') : undefined,
+    (outcomes) => updatesPreferences.publishLibraryUpdates(outcomes), scope, options);
 }

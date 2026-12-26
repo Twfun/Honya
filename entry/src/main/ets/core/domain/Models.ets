@@ -22,6 +22,7 @@ export interface MangaBackupDetails {
   readonly artist?: string;
   readonly author?: string;
   readonly description?: string;
+  readonly aliases?: string[];
   readonly genre: string[];
   readonly status: number;
 }
@@ -178,6 +179,7 @@ export interface ChapterSummary {
   readonly read: boolean;
   readonly downloaded: boolean;
   readonly pageCount: number;
+  readonly lastPageRead?: number;
   readonly bookmark?: boolean;
   readonly dateFetch?: string;
   readonly dateUpload?: string;
@@ -206,6 +208,7 @@ export interface PageDescriptor {
   readonly url: string;
   readonly headers?: Record<string, string>;
   readonly localUri?: string;
+  readonly ruleRevision?: string;
 }
 
 export interface ReadingHistoryItem {
@@ -273,6 +276,12 @@ export interface ReaderSettings extends MangaReaderSettings {
 
 export type DownloadState = 'queued' | 'running' | 'paused' | 'completed' | 'failed' | 'cancelled';
 
+export interface BookDownloadBatch {
+  readonly mangaId: string;
+  readonly chapterIds: string[];
+  readonly downloadedChapterIds: string[];
+}
+
 export interface DownloadTask {
   readonly id: string;
   readonly mangaId: string;
@@ -303,6 +312,7 @@ export interface UpdateItem {
   readonly bookmark: boolean;
   readonly downloaded: boolean;
   readonly lastPageRead: number;
+  readonly hasPageOffset: boolean;
 }
 
 /**

@@ -18,20 +18,30 @@ class ScreenPrivacy {
   private readerIncognito: boolean = false;
   private globalIncognito: boolean = false;
   private pending: Promise<void> = Promise.resolve();
+  private windowPending: Promise<void> = Promise.resolve();
+  private userPrivacyRequested: boolean = false;
+  private appLockPreview: boolean = false;
+  private appliedPrivacy?: boolean;
   private startupFailed: boolean = false;
 
-  async attach(context: Context, mainWindow: window.Window): Promise<void> {
+  async attach(context: Context, mainWindow: window.Window, globalIncognito: boolean): Promise<void> {
+    if (this.mainWindow !== mainWindow) {
+      this.windowPending = Promise.resolve();
+      this.appliedPrivacy = false;
+    }
     this.mainWindow = mainWindow;
     this.readerIncognito = false;
+    this.globalIncognito = globalIncognito;
     try {
-      this.store = await preferences.getPreferences(context, { name: 'security' });
-      const mode = await this.store.get(MODE_KEY, SecureScreenMode.Incognito);
+      const store = await preferences.getPreferences(context, { name: 'security' });
+      const mode = await store.get(MODE_KEY, SecureScreenMode.Incognito);
+      if (this.mainWindow !== mainWindow) return;
+      this.store = store;
       this.mode = mode === SecureScreenMode.Always || mode === SecureScreenMode.Never ? mode : SecureScreenMode.Incognito;
-      if (this.mode === SecureScreenMode.Always || (this.mode === SecureScreenMode.Incognito && this.globalIncognito)) {
-        await this.apply(this.mode, this.globalIncognito);
-      }
-      this.startupFailed = false;
+      await this.apply(this.mode, this.globalIncognito);
+      if (this.mainWindow === mainWindow) this.startupFailed = false;
     } catch (error) {
+      if (this.mainWindow !== mainWindow) return;
       this.startupFailed = true;
       throw new Error(error instanceof Error ? error.message : String(error));
     }
@@ -39,6 +49,7 @@ class ScreenPrivacy {
 
   detach(): void {
     this.mainWindow = undefined;
+    this.userPrivacyRequested = false;
   }
 
   getMode(): SecureScreenMode {
@@ -86,11 +97,36 @@ class ScreenPrivacy {
     });
   }
 
-  private apply(mode: SecureScreenMode, incognito: boolean): Promise<void> {
+  setAppLockPreview(enabled: boolean): Promise<void> {
+    this.appLockPreview = enabled;
+    return this.mainWindow ? this.updateWindowPrivacy() : Promise.resolve();
+  }
+
+  private async apply(mode: SecureScreenMode, incognito: boolean): Promise<void> {
+    const mainWindow = this.mainWindow;
+    const previous = this.userPrivacyRequested;
+    this.userPrivacyRequested = mode === SecureScreenMode.Always || (mode === SecureScreenMode.Incognito && incognito);
+    try {
+      await this.updateWindowPrivacy();
+    } catch (error) {
+      if (this.mainWindow === mainWindow) this.userPrivacyRequested = previous;
+      throw new Error(error instanceof Error ? error.message : String(error));
+    }
+  }
+
+  private updateWindowPrivacy(): Promise<void> {
     const mainWindow = this.mainWindow;
     if (!mainWindow) return Promise.reject(new Error('无法读取主窗口'));
-    return mainWindow.setWindowPrivacyMode(mode === SecureScreenMode.Always ||
-      (mode === SecureScreenMode.Incognito && incognito));
+    const next = this.windowPending.then(async () => {
+      if (this.mainWindow !== mainWindow) return;
+      const requested = this.userPrivacyRequested || this.appLockPreview;
+      if (this.appliedPrivacy === requested) return;
+      this.appliedPrivacy = undefined;
+      await mainWindow.setWindowPrivacyMode(requested);
+      if (this.mainWindow === mainWindow) this.appliedPrivacy = requested;
+    });
+    this.windowPending = next.catch(() => {});
+    return next;
   }
 
   private enqueue(action: () => Promise<void>): Promise<void> {

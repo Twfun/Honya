@@ -1,8 +1,9 @@
 import { pageMotion } from './components/PageMotion';
 import { showPageAlert, hasPageDialog, pageSheetOptions } from './components/PageDialogs';
+import { syncMarkedReadFromPage } from './components/TrackingProgressPrompt';
 import { webview } from '@kit.ArkWeb';
 import pasteboard from '@ohos.pasteboard';
-import { parseHttpUrl } from '../core/source/rules/LegadoHttp';
+import { publicWebAddress, publicWebUsesDomStorage } from '../core/source/rules/LegadoHttp';
 import { backDispatcher } from '../core/navigation/BackDispatcher';
 import { BatchDownloadMode, batchDownloadCandidates, continueChapter } from '../core/reader/ChapterNavigation';
 import { CHAPTER_SORT_OPTIONS, ChapterPrefs, ChapterSortOption, DEFAULT_CHAPTER_PREFS, decodeChapterPrefs,
@@ -12,18 +13,21 @@ import { arrangeChapters, uploadTimestamp } from '../core/library/ChapterSort';
 import { availableScanlators, filterExcludedScanlators } from '../core/library/ScanlatorFilter';
 import { ManwaCoverImage } from './components/ManwaCoverImage';
 import { ChapterReadButton } from './components/ChapterReadButton';
+import { ChapterListDataSource } from './components/ChapterListDataSource';
+import { BookDownloadProgress } from './components/BookDownloadProgress';
 import { DetailCoverBackdrop } from './components/DetailCoverBackdrop';
 import { isManwaCoverUri } from '../core/source/ManwaPageFormat';
 import { recordReleaseSync } from '../core/data/ReleasePrediction';
 import { setSystemBarOverride } from '../core/data/AppearancePreferences';
-import { applyRemoteMangaDisplay } from '../core/data/LibraryUpdateRuntime';
+import { applyRemoteMangaDisplay, remoteChapterMetadata, remoteMangaMetadata, SourceRefresh, SourceRefreshResult } from '../core/data/LibraryUpdateRuntime';
 import { updatesPreferences } from '../core/data/UpdatesPreferences';
-import { ChapterSummary, MangaBackupDetails, MangaSummary, PageDescriptor } from '../core/domain/Models';
+import { ChapterSummary, DownloadTask, MangaSummary, PageDescriptor } from '../core/domain/Models';
+import { chapterDownloadLabel, chapterDownloadStatusText, hasUnreflectedCompletedDownload } from '../core/reader/DownloadPolicy';
 import { LibraryRepository } from '../core/library/LibraryRepository';
 import { copyMangaReadingState } from '../core/library/MangaSourceMigration';
 import { downloadRuntime } from '../core/reader/DownloadRuntime';
-import { storeChapterPages, storeChapterPagesIfMissing } from '../core/reader/ChapterPageStore';
-import { libraryRuntime } from '../core/data/LibraryRuntime';
+import { storeChapterPages, storeCurrentChapterPages, withChapterPageRefresh } from '../core/reader/ChapterPageStore';
+import { ChapterReadTarget, libraryRuntime } from '../core/data/LibraryRuntime';
 import { SourceCatalogEntry } from '../core/source/SourceCatalog';
 import { SourceAdapter, SourceChapter, SourceMangaDetails } from '../core/source/SourceAdapterContracts';
 import { sourceRuntime } from '../core/source/SourceRuntime';
@@ -45,6 +49,7 @@ const SRC_STATUS_CLOCK: string = 'M11.99 2C6.47 2 2 6.48 2 12s4.47 10 9.99 10C17
 @Component
 export struct SourceMangaPage {
   @StorageProp('appBottomInset') private bottomInset: number = 0;
+  @StorageProp('appThemeError') private themeError: string = '#AD241D';
   @StorageProp('appThemeBg') private themeBg: string = '#FFFBFE';
   @StorageProp('appThemeShellBg') private themeShellBg: string = '#FFFBFE';
   @StorageProp('appThemeCardBg') private themeCardBg: string = '#F3EDF7';
@@ -68,9 +73,11 @@ export struct SourceMangaPage {
   @State private chapters: SourceChapter[] = [];
   @State private loading: boolean = false;
   @State private loaded: boolean = false;
-  @State private chapterStates: ChapterSummary[] = [];
-  @State private chapterPrefs: ChapterPrefs = DEFAULT_CHAPTER_PREFS;
-  @State private excludedScanlators: string[] = [];
+  @State @Watch('updateVisibleChapters') private chapterStates: ChapterSummary[] = [];
+  @State @Watch('updateVisibleChapters') private chapterPrefs: ChapterPrefs = DEFAULT_CHAPTER_PREFS;
+  @State @Watch('updateVisibleChapters') private excludedScanlators: string[] = [];
+  @State private visibleChapters: ChapterSummary[] = [];
+  private readonly chapterRows: ChapterListDataSource = new ChapterListDataSource();
   @State private prefsOpen: boolean = false;
   @State private chapterFilterTab: number = 0;
   @State @Watch('syncCoverPreviewBars') private coverPreviewOpen: boolean = false;
@@ -81,6 +88,8 @@ export struct SourceMangaPage {
   @State private chapterNotice: string = '';
   @State private savedChapterId: string = '';
   @State private descriptionExpanded: boolean = false;
+  @StorageProp('downloadProgressTasks') @Watch('onDownloadTasksChanged') private downloadTasks: DownloadTask[] = [];
+  @StorageProp('downloadWaitingForWifi') private downloadWaitingForWifi: boolean = false;
   @State private savingFavorite: boolean = false;
   @State private customCoverFailed: boolean = false;
   @State private coverFailed: boolean = false;
@@ -106,6 +115,7 @@ export struct SourceMangaPage {
   @State private migrationRemoveDownloads: boolean = false;
   @State private catalogReady: boolean = false;
   @State private webAddress: string = '';
+  @State private webDisplayedAddress: string = '';
   @State private webProgress: number = 0;
   @State private webLoading: boolean = false;
   @State private webFailed: boolean = false;
@@ -156,26 +166,13 @@ export struct SourceMangaPage {
     return true;
   }
 
-  private publicWebAddress(address: string): string {
-    try {
-      const link = parseHttpUrl(address);
-      let sensitive = false;
-      link.searchParams.forEach((_value: string, name: string) => {
-        if (/^(?:access[_-]?token|refresh[_-]?token|token|auth(?:orization)?|api[_-]?key|key|pass(?:word)?|session(?:id)?|sign(?:ature)?)$/i.test(name)) {
-          sensitive = true;
-        }
-      });
-      return sensitive ? '' : link.href;
-    } catch (_) {
-      return '';
-    }
-  }
-
   private openWebPage(): void {
-    const address = this.publicWebAddress(this.details.detailUrl ?? '');
+    const address = publicWebAddress(this.details.detailUrl ?? '');
     if (!address) return;
+    this.webProgress = 0;
     this.webLoading = true;
     this.webFailed = false;
+    this.webDisplayedAddress = address;
     this.webAddress = address;
   }
 
@@ -187,38 +184,53 @@ export struct SourceMangaPage {
     this.loading = true;
     this.errorMessage = '';
     this.failedChapter = '';
+    const mangaId = this.mangaId();
+    const remoteId = this.remoteId;
+    const refresh = new SourceRefresh(mangaId);
     try {
-      const adapter = this.adapter ?? await sourceRuntime.getAdapter(this.source);
-      if (!this.open) return;
+      const adapter = await sourceRuntime.getAdapter(this.source);
+      if (!this.open || this.mangaId() !== mangaId) return;
       this.adapter = adapter;
-      const details = await adapter.getDetails(this.remoteId);
-      if (!this.open) return;
-      if (details.coverUri !== this.details.coverUri) this.coverFailed = false;
-      this.details = details;
-      const chapters = await adapter.getChapters(this.remoteId);
-      if (!this.open) return;
-      await this.persistChapters(chapters);
-      await recordReleaseSync(libraryRuntime.getRepository(), this.mangaId());
-      await this.refreshReadingState(chapters);
+      const details = await adapter.getDetails(remoteId);
+      if (!this.open || this.mangaId() !== mangaId) return;
+      this.showRefreshedDetails(refresh.latestDetails(details));
+      const chapters = await sourceRuntime.getChapters(mangaId, adapter, remoteId);
+      if (!this.open || this.mangaId() !== mangaId) return;
+      const persisted = await this.persistChapters(mangaId, adapter, details, chapters, refresh);
+      if (!this.open || this.mangaId() !== mangaId) return;
+      if (persisted) {
+        await recordReleaseSync(libraryRuntime.getRepository(), mangaId)
+          .catch(() => console.warn('Chapter update prediction failed'));
+      }
+      const current = refresh.latestChapters(chapters);
+      await this.refreshReadingState(current);
       await this.loadChapterPrefs();
-      if (!this.open) return;
-      this.chapters = chapters;
+      if (!this.open || this.mangaId() !== mangaId) return;
+      this.showRefreshedDetails(refresh.latestDetails(details));
+      this.chapters = current;
       this.usingSavedChapters = false;
       this.loaded = true;
-      this.catalogReady = chapters.length > 0;
+      this.catalogReady = current.length > 0;
       if (this.catalogReady && this.migrationOriginId && !this.migrationPromptShown) {
         this.migrationPromptShown = true;
         await this.chooseMigrationOrigin();
       }
     } catch (error) {
-      if (!this.open) return;
+      if (!this.open || this.mangaId() !== mangaId) return;
+      this.showRefreshedDetails(refresh.latestDetails(this.details));
       this.errorMessage = error instanceof Error ? error.message : String(error);
       if (this.chapters.length === 0 && !this.migrationOriginId) {
         await this.loadSavedChapters().catch(() => {});
       }
     } finally {
+      refresh.finish();
       this.loading = false;
     }
+  }
+
+  private showRefreshedDetails(details: SourceMangaDetails): void {
+    if (details.coverUri !== this.details.coverUri) this.coverFailed = false;
+    this.details = details;
   }
 
   private async loadSavedChapters(): Promise<void> {
@@ -244,10 +256,16 @@ export struct SourceMangaPage {
     }
   }
 
+  private onDownloadTasksChanged(): void {
+    if (this.open && hasUnreflectedCompletedDownload(this.chapterStates, this.downloadTasks)) {
+      this.refreshReadingState().catch(() => {});
+    }
+  }
+
   private async refreshReadingState(chapters: SourceChapter[] = this.chapters): Promise<void> {
     const repository = libraryRuntime.getRepository();
     const results = await repository.listChapters(this.mangaId());
-    const progress = await repository.getProgress(this.mangaId());
+    const progress = await libraryRuntime.getReaderProgress(this.mangaId());
     if (!this.open) return;
     const ids = new Set<string>(chapters.map((chapter: SourceChapter): string => this.chapterId(chapter)));
     this.chapterStates = results.filter((chapter: ChapterSummary): boolean => ids.has(chapter.id));
@@ -263,8 +281,9 @@ export struct SourceMangaPage {
     return chapter ? this.remoteChapter(chapter.id) : undefined;
   }
 
-  private visibleChapters(): ChapterSummary[] {
-    return arrangeChapters(filterExcludedScanlators(this.chapterStates, this.excludedScanlators), this.chapterPrefs);
+  private updateVisibleChapters(): void {
+    this.visibleChapters = arrangeChapters(filterExcludedScanlators(this.chapterStates, this.excludedScanlators), this.chapterPrefs);
+    this.chapterRows.replace(this.visibleChapters);
   }
 
   private async loadChapterPrefs(): Promise<void> {
@@ -330,7 +349,7 @@ export struct SourceMangaPage {
   }
 
   private selectableChapters(): ChapterSummary[] {
-    return this.visibleChapters().filter((chapter: ChapterSummary): boolean =>
+    return this.visibleChapters.filter((chapter: ChapterSummary): boolean =>
       this.selectionMode !== 'download' || !chapter.downloaded);
   }
 
@@ -375,11 +394,12 @@ export struct SourceMangaPage {
   }
 
   private selectedRows(): ChapterSummary[] {
-    return this.visibleChapters().filter((chapter: ChapterSummary): boolean => this.selectedChapters.includes(chapter.id));
+    return this.visibleChapters.filter((chapter: ChapterSummary): boolean => this.selectedChapters.includes(chapter.id));
   }
 
   private async updateSelected(field: string, value: boolean): Promise<void> {
     if (this.editingChapters || this.selectedChapters.length === 0) return;
+    const mangaId = this.mangaId();
     const ids = this.selectedChapters.slice();
     const unread = field === 'read' && value ? this.selectedRows()
       .filter((chapter: ChapterSummary): boolean => !chapter.read)
@@ -388,12 +408,17 @@ export struct SourceMangaPage {
     this.editingChapters = true;
     this.chapterNotice = '';
     try {
-      await repository.runInTransaction(async () => {
-        for (const id of ids) {
-          if (field === 'read') await repository.markChapterRead(id, value);
-          else await repository.markChapterBookmarked(id, value);
-        }
-      });
+      if (field === 'read' && !value) {
+        await libraryRuntime.markChaptersUnread(ids.map((chapterId: string): ChapterReadTarget => ({ mangaId, chapterId })));
+      } else {
+        await repository.runInTransaction(async (writer: LibraryRepository) => {
+          for (const id of ids) {
+            if (field === 'read') await writer.markChapterRead(id, true);
+            else await writer.markChapterBookmarked(id, value);
+          }
+        });
+      }
+      syncMarkedReadFromPage(this.getUIContext(), [mangaId], unread);
       await downloadRuntime.removeReadDownloads(unread, true);
       await this.refreshReadingState();
       if (!this.open) return;
@@ -470,16 +495,27 @@ export struct SourceMangaPage {
 
   private async enqueueChapters(mode: BatchDownloadMode, ids?: string[]): Promise<void> {
     if (this.editingChapters) return;
-    const candidates = batchDownloadCandidates(this.chapterStates, this.excludedScanlators, mode)
+    const wholeBook = mode === 'all' && ids === undefined;
+    const chapters = batchDownloadCandidates(this.chapterStates, this.excludedScanlators, mode, wholeBook)
       .filter((chapter: ChapterSummary): boolean => ids === undefined || ids.includes(chapter.id));
+    const candidates = wholeBook ? chapters.filter((chapter: ChapterSummary): boolean => !chapter.downloaded) : chapters;
+    const mangaId = this.mangaId();
+    const title = this.details.title || this.initialTitle;
     this.editingChapters = true;
     this.chapterNotice = '';
     let queued = 0;
-    for (const chapter of candidates) {
+    if (wholeBook) {
       try {
-        await downloadRuntime.enqueueChapter(this.details.title || this.initialTitle, chapter);
-        queued++;
+        await downloadRuntime.enqueueBookDownload(mangaId, title, chapters);
+        queued = candidates.length;
       } catch (_) {}
+    } else {
+      for (const chapter of candidates) {
+        try {
+          await downloadRuntime.enqueueChapter(title, chapter);
+          queued++;
+        } catch (_) {}
+      }
     }
     this.editingChapters = false;
     if (!this.open) return;
@@ -531,30 +567,24 @@ export struct SourceMangaPage {
   }
 
   /** Chapters are stored locally so the reader can move between them without re-querying the source. */
-  private async persistChapters(chapters: SourceChapter[]): Promise<void> {
+  private async persistChapters(mangaId: string, adapter: SourceAdapter, details: SourceMangaDetails,
+    chapters: SourceChapter[], refresh: SourceRefresh): Promise<boolean | undefined> {
     const repository = libraryRuntime.getRepository();
-    // chapter.manga_id is a foreign key, so the parent row has to exist first.
-    await this.ensureMangaRow(repository);
-    const existing: ChapterSummary[] = await repository.listChapters(this.mangaId());
-    for (let index: number = 0; index < chapters.length; index++) {
-      const chapter: SourceChapter = chapters[index];
-      const previous: ChapterSummary | undefined = existing.find((item: ChapterSummary): boolean => item.id === this.chapterId(chapter));
-      await repository.saveChapter({
-        id: this.chapterId(chapter),
-        mangaId: this.mangaId(),
-        name: chapter.name,
-        chapterNumber: chapter.chapterNumber,
-        read: previous ? previous.read : false,
-        downloaded: previous ? previous.downloaded : false,
-        pageCount: previous ? previous.pageCount : 0,
-        // Keep the source's publication time and listing ordinal; without these
-        // the chapter list cannot offer "更新时间" or "来源顺序" honestly.
-        dateUpload: chapter.dateUploaded !== undefined ? String(chapter.dateUploaded) : undefined,
-        sourceOrder: index,
-        // The scanlation group, so the chapter list's scanlator filter has data.
-        scanlator: chapter.scanlator
+    const updateTitles = await updatesPreferences.getUpdateMangaTitles().catch(() => false);
+    const saved = await refresh.save(repository, adapter.sourceId, adapter, { details, chapters },
+      async (writer: LibraryRepository, result: SourceRefreshResult): Promise<boolean | undefined> => {
+        if (!this.open || this.mangaId() !== mangaId) return undefined;
+        const manga = await this.ensureMangaRow(writer, refresh.latestDetails(details));
+        if (!manga) return undefined;
+        if (result.details) await applyRemoteMangaDisplay(writer, manga, result.details, manga.favorite && updateTitles);
+        if (result.chapters) {
+          const fetchedAt = manga.favorite ? Date.now() : undefined;
+          await writer.saveRemoteChapters(mangaId, remoteChapterMetadata(mangaId, result.chapters, fetchedAt));
+        }
+        return result.chapters !== undefined;
       });
-    }
+    if (saved === undefined) this.showStoredManga(await repository.getManga(mangaId));
+    return saved;
   }
 
   private chapterId(chapter: SourceChapter): string { return `${this.mangaId()}#${chapter.remoteId}`; }
@@ -568,66 +598,37 @@ export struct SourceMangaPage {
    * does NOT silently add the manga to the bookshelf; adding to the library still
    * flips `favorite` through `addToLibrary`.
    */
-  private sourceStatus(): number {
-    const status = this.details.status?.trim().toLowerCase();
-    if (status === '连载中' || status === '连载' || status === 'ongoing' || status === 'publishing') return 1;
-    if (status === '已完结' || status === '完结' || status === 'completed' || status === 'finished') return 2;
-    if (status === 'licensed' || status === '已授权') return 3;
-    if (status === 'publishing finished' || status === '出版完毕') return 4;
-    if (status === 'cancelled' || status === 'canceled' || status === '已取消') return 5;
-    if (status === 'on hiatus' || status === 'hiatus' || status === '休刊') return 6;
-    return 0;
-  }
-
-  private withSourceStatus(known: MangaBackupDetails | undefined, status: number): MangaBackupDetails {
-    return { notes: known?.notes, tracking: known?.tracking, artist: known?.artist ?? this.details.artist,
-      author: known?.author ?? this.details.author, description: known?.description ?? this.details.description,
-      genre: known?.genre ?? this.details.genres ?? [], status };
-  }
-
-  private async ensureMangaRow(repository: LibraryRepository): Promise<void> {
+  private async ensureMangaRow(repository: LibraryRepository, details: SourceMangaDetails = this.details): Promise<MangaSummary | undefined> {
     const mangaId: string = this.mangaId();
-    const existing: MangaSummary[] = await repository.listManga();
-    const known: MangaSummary | undefined = existing.find((item: MangaSummary): boolean => item.id === mangaId);
-    const status = this.sourceStatus();
-    if (known) {
-      this.inLibrary = known.favorite;
-      if ((known.customCoverUri ?? '') !== this.customCoverUri) this.customCoverFailed = false;
-      this.customCoverUri = known.customCoverUri ?? '';
-      if (status > 0 && known.backupDetails?.status !== status) {
-        await repository.saveManga({
-          id: known.id, sourceId: known.sourceId, title: known.title, coverUri: known.coverUri,
-          favorite: known.favorite, unreadCount: known.unreadCount,
-          backupDetails: this.withSourceStatus(known.backupDetails, status)
-        });
-      }
-      const updateTitles = known.favorite && await updatesPreferences.getUpdateMangaTitles().catch(() => false);
-      await applyRemoteMangaDisplay(repository, known, this.details, updateTitles);
-      return;
+    const sourceId = this.source.sourceId;
+    const title = details.title.length > 0 ? details.title : this.initialTitle;
+    let known = await repository.getManga(mangaId);
+    if (!known) {
+      await repository.saveManga({
+        id: mangaId,
+        sourceId,
+        title,
+        coverUri: details.coverUri,
+        favorite: false,
+        unreadCount: 0,
+        backupDetails: remoteMangaMetadata(details)
+      }, 'insertIfMissing');
+      known = await repository.getManga(mangaId);
     }
-    await repository.saveManga({
-      id: mangaId,
-      sourceId: this.source.sourceId,
-      title: this.details.title.length > 0 ? this.details.title : this.initialTitle,
-      coverUri: this.details.coverUri,
-      favorite: false,
-      unreadCount: 0,
-      backupDetails: status > 0 ? this.withSourceStatus(undefined, status) : undefined
-    });
+    this.showStoredManga(known);
+    return known;
+  }
+
+  private showStoredManga(known?: MangaSummary): void {
+    if (!known || !this.open || this.mangaId() !== known.id) return;
+    this.inLibrary = known.favorite;
+    if ((known.customCoverUri ?? '') !== this.customCoverUri) this.customCoverFailed = false;
+    this.customCoverUri = known.customCoverUri ?? '';
   }
 
   private changeLibraryMembership(): void {
     if (!this.loaded || this.savingFavorite || this.loading || this.migrating) return;
-    if (!this.inLibrary) {
-      this.saveFavorite(true);
-      return;
-    }
-    showPageAlert(this.getUIContext(), {
-      title: '移出书架',
-      message: `确定将「${this.details.title || this.initialTitle}」移出书架？`,
-      primaryButton: { value: '取消', action: () => {} },
-      secondaryButton: { value: '移出', action: () => { this.saveFavorite(false); } }
-    });
+    this.saveFavorite(!this.inLibrary);
   }
 
   private async saveFavorite(favorite: boolean): Promise<void> {
@@ -739,27 +740,32 @@ export struct SourceMangaPage {
       // relationalStore enforces this, so the ordering bug never showed up in the
       // in-memory repository or the Node harness.
       if (!wanted()) return;
-      if (!cached.some((page: PageDescriptor): boolean => !!page.url || !!page.localUri)) {
+      // The reader also checks chapters opened from the bookshelf and during preloading.
+      const verifyGuest = await sourceRuntime.requiresCurrentGuestAccess(mangaId);
+      if (!wanted()) return;
+      if (!verifyGuest && !cached.some((page: PageDescriptor): boolean => !!page.url || !!page.localUri)) {
         if (!adapter) throw new Error('来源不可用，且本章没有可用的离线页面');
-        const pages = await adapter.getPages(this.remoteId, chapter.remoteId);
-        if (!wanted()) return;
-        if (!pages.some((page: PageDescriptor): boolean => !!page.url || !!page.localUri)) {
-          throw new Error('来源未返回本章图片地址');
-        }
-        const chapters = await repository.listChapters(mangaId);
-        if (!wanted()) return;
-        const existing = chapters.find((item: ChapterSummary): boolean => item.id === chapterId);
-        if (existing) {
-          if (cached.length === 0) await storeChapterPagesIfMissing(repository, chapterId, pages);
-          else await storeChapterPages(repository, existing, pages);
-        } else {
-          await this.ensureMangaRow(repository);
-          if (!wanted()) return;
-          await storeChapterPages(repository, {
-            id: chapterId, mangaId: this.mangaId(), name: chapter.name, chapterNumber: chapter.chapterNumber,
-            read: false, downloaded: false, pageCount: pages.length
-          }, pages);
-        }
+        await withChapterPageRefresh(chapterId, () => adapter.getPages(this.remoteId, chapter.remoteId),
+          async (pages: PageDescriptor[], isCurrent: boolean): Promise<boolean | undefined> => {
+            if (!wanted() || !isCurrent) return undefined;
+            if (!pages.some((page: PageDescriptor): boolean => !!page.url || !!page.localUri)) {
+              throw new Error('来源未返回本章图片地址');
+            }
+            const chapters = await repository.listChapters(mangaId);
+            if (!wanted()) return undefined;
+            const existing = chapters.find((item: ChapterSummary): boolean => item.id === chapterId);
+            if (existing) {
+              await storeCurrentChapterPages(repository, existing, pages);
+            } else {
+              await this.ensureMangaRow(repository);
+              if (!wanted()) return undefined;
+              await storeChapterPages(repository, {
+                id: chapterId, mangaId, name: chapter.name, chapterNumber: chapter.chapterNumber,
+                read: false, downloaded: false, pageCount: pages.length
+              }, pages);
+            }
+            return true;
+          });
       }
       if (!wanted()) return;
       this.busyChapter = '';
@@ -904,7 +910,7 @@ export struct SourceMangaPage {
           .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
           .onClick(() => { this.chooseMigrationOrigin(); })
         }
-        if (this.publicWebAddress(this.details.detailUrl ?? '')) {
+        if (publicWebAddress(this.details.detailUrl ?? '')) {
           Column({ space: 4 }) {
             Stack({ alignContent: Alignment.Center }) {
               Circle({ width: 18, height: 18 }).fill(Color.Transparent).stroke(this.themeSubtext).strokeWidth(1.6)
@@ -934,7 +940,7 @@ export struct SourceMangaPage {
 
       if (this.errorMessage) {
         Column({ space: 10 }) {
-          Text(this.errorMessage).fontSize(14).fontColor('#B3261E').textAlign(TextAlign.Center)
+          Text(this.errorMessage).fontSize(14).fontColor(this.themeError).textAlign(TextAlign.Center)
           Button('重试').fontSize(13).onClick(() => { this.retry(); })
         }.width('100%').padding(16)
       }
@@ -1009,7 +1015,12 @@ export struct SourceMangaPage {
           .padding({ left: 16, right: 16, top: 6 })
       }
 
-      Column() {
+      Column({ space: 4 }) {
+        if (this.details.aliases?.length) {
+          Text(`别名：${this.details.aliases.join('、')}`).fontSize(13).lineHeight(19)
+            .fontColor(this.themeSubtext).width('100%').maxLines(this.descriptionExpanded ? 100 : 2)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+        }
         Text(this.details.description?.trim() ? this.details.description.trim() : '暂无简介')
           .fontSize(14)
           .fontColor(this.details.description?.trim() ? this.themeSubtext : '#9CA3AF')
@@ -1017,7 +1028,7 @@ export struct SourceMangaPage {
           .maxLines(this.descriptionExpanded ? 200 : 3)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
           .width('100%')
-        if (this.details.description && this.details.description.trim().length > 60) {
+        if ((this.details.aliases?.length ?? 0) > 0 || (this.details.description?.trim().length ?? 0) > 60) {
           Row() {
             Shape() {
               Path().commands(this.descriptionExpanded ? SRC_CHEVRON_UP : SRC_CHEVRON_DOWN)
@@ -1060,7 +1071,7 @@ export struct SourceMangaPage {
     Column() {
       if (this.chapters.length > 0) {
         Row({ space: 8 }) {
-          Text(`${this.visibleChapters().length} 章`)
+          Text(`${this.visibleChapters.length} 章`)
             .fontSize(17).fontWeight(FontWeight.Medium).fontColor(this.themeText)
           if (hasActiveChapterFilters(this.chapterPrefs) || this.excludedScanlators.length > 0) {
             Text('已筛选')
@@ -1071,6 +1082,7 @@ export struct SourceMangaPage {
         .width('100%').padding({ left: 16, right: 16, top: 12, bottom: 12 })
         .enabled(!this.selectionMode && !this.migrationOpen)
         .onClick(() => { if (!hasPageDialog()) this.prefsOpen = true; })
+        BookDownloadProgress({ mangaId: this.mangaId() })
       }
 
       if (this.loading && this.chapters.length === 0) {
@@ -1083,18 +1095,14 @@ export struct SourceMangaPage {
           Text('暂无章节').fontSize(18).fontWeight(FontWeight.Medium).fontColor(this.themeText)
           Button('刷新章节').fontSize(13).onClick(() => { this.load(); })
         }.width('100%').padding({ top: 48, bottom: 48 })
-      } else if (this.chapterStates.length > 0 && this.visibleChapters().length === 0) {
+      } else if (this.chapterStates.length > 0 && this.visibleChapters.length === 0) {
         Column({ space: 12 }) {
           Text('没有符合筛选条件的章节').fontSize(16).fontColor(this.themeSubtext)
           Button('清除筛选').fontSize(13).enabled(!this.savingChapterPrefs)
             .onClick(() => { this.clearChapterFilters(); })
         }.width('100%').padding({ top: 28, bottom: 28 })
-      } else {
-        ForEach(this.visibleChapters(), (chapter: ChapterSummary) => {
-          this.chapterRow(chapter)
-        }, (chapter: ChapterSummary) => `${chapter.id}:${chapter.read}:${chapter.bookmark}:${chapter.downloaded}:${chapter.name}:${chapter.dateUpload ?? ''}:${chapter.scanlator ?? ''}:${this.displaysChapterNumber()}`)
       }
-    }.width('100%').alignItems(HorizontalAlign.Start).padding({ top: 8, bottom: 80 })
+    }.width('100%').alignItems(HorizontalAlign.Start).padding({ top: 8 })
   }
 
   private clearChapterFilters(): void {
@@ -1331,14 +1339,19 @@ export struct SourceMangaPage {
           LoadingProgress().width(20).height(20)
         } else {
           Stack() {
-            Shape() {
-              Path().commands(chapter.downloaded ? SRC_DOWNLOAD_DONE : SRC_DOWNLOAD_IDLE)
-                .fill(chapter.downloaded ? this.themePrimary : this.themeSubtext)
-                .strokeWidth(0)
-            }.viewPort({ x: 0, y: 0, width: '24px', height: '24px' }).width(24).height(24)
+            if (this.chapterDownloadProgress(chapter).length > 0) {
+              Text(this.chapterDownloadProgress(chapter)).fontSize(12).fontColor(this.themePrimary)
+            } else {
+              Shape() {
+                Path().commands(chapter.downloaded ? SRC_DOWNLOAD_DONE : SRC_DOWNLOAD_IDLE)
+                  .fill(chapter.downloaded ? this.themePrimary : this.themeSubtext)
+                  .strokeWidth(0)
+              }.viewPort({ x: 0, y: 0, width: '24px', height: '24px' }).width(24).height(24)
+            }
           }
             .width(43).height(43)
-            .accessibilityText(chapter.downloaded ? '已下载' : '下载')
+            .accessibilityText(chapter.downloaded ? '已下载' : `下载 ${this.chapterDownloadProgress(chapter)}`.trim())
+            .accessibilityDescription(chapterDownloadStatusText(chapter, this.downloadTasks, this.downloadWaitingForWifi))
             .enabled(!this.editingChapters && !this.migrationOpen)
             .bindMenu([
               { value: '下载', enabled: !chapter.downloaded, action: () => { this.enqueueChapters('all', [chapter.id]); } },
@@ -1356,10 +1369,17 @@ export struct SourceMangaPage {
     return this.busyChapter.length > 0 && id === `${this.mangaId()}#${this.busyChapter}`;
   }
 
+  private chapterDownloadProgress(chapter: ChapterSummary): string {
+    if (chapter.downloaded) return '';
+    return chapterDownloadLabel(this.downloadTasks.find((task: DownloadTask): boolean => task.chapterId === chapter.id));
+  }
+
   private chapterSubtitle(chapter: ChapterSummary): string {
     const parts: string[] = [];
     const date = new Date(uploadTimestamp(chapter) ?? NaN);
     if (Number.isFinite(date.getTime())) parts.push(date.toLocaleDateString());
+    const downloadStatus = chapterDownloadStatusText(chapter, this.downloadTasks, this.downloadWaitingForWifi);
+    if (downloadStatus) parts.push(downloadStatus);
     if (chapter.scanlator) parts.push(chapter.scanlator);
     return parts.join(' · ');
   }
@@ -1377,7 +1397,8 @@ export struct SourceMangaPage {
           if (selected.some((chapter: ChapterSummary): boolean => !chapter.read)) {
             Button('标记已读').fontSize(12).onClick(() => { this.updateSelected('read', true); })
           }
-          if (selected.some((chapter: ChapterSummary): boolean => chapter.read || chapter.id === this.savedChapterId)) {
+          if (selected.some((chapter: ChapterSummary): boolean =>
+            chapter.read || (chapter.lastPageRead ?? 0) > 0 || chapter.id === this.savedChapterId)) {
             Button('标记未读').fontSize(12).onClick(() => { this.updateSelected('read', false); })
           }
           if (selected.some((chapter: ChapterSummary): boolean => chapter.downloaded)) {
@@ -1406,7 +1427,7 @@ export struct SourceMangaPage {
           .onClick(() => { this.handleBack(); })
         Column({ space: 2 }) {
           Text('WebView').fontSize(18).fontWeight(FontWeight.Medium).fontColor(this.themeText)
-          Text(this.webAddress).fontSize(12).fontColor(this.themeSubtext).maxLines(1)
+          Text(this.webDisplayedAddress).fontSize(12).fontColor(this.themeSubtext).maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
         }.layoutWeight(1).alignItems(HorizontalAlign.Start)
       }.width('100%').height(56).padding({ right: 12 })
@@ -1416,22 +1437,47 @@ export struct SourceMangaPage {
         .accessibilityText('正在加载 WebView').accessibilityDescription('正在加载 WebView')
       if (this.webFailed) {
         Row({ space: 12 }) {
-          Text('WebView 加载失败').fontColor('#B3261E')
+          Text('WebView 加载失败').fontColor(this.themeError)
           Button('重试').fontSize(12).onClick(() => {
+            if (!this.webAddress) return;
+            this.webProgress = 0;
             this.webFailed = false;
             this.webLoading = true;
-            this.webController.refresh();
+            try {
+              this.webController.refresh();
+            } catch (_) {
+              this.webLoading = false;
+              this.webFailed = true;
+            }
           })
         }.padding(12)
       }
       Web({ src: this.webAddress, controller: this.webController, incognitoMode: true })
         .width('100%').layoutWeight(1).fileAccess(false).mixedMode(MixedMode.None)
+        .domStorageAccess(publicWebUsesDomStorage(this.webAddress))
         .onLoadIntercept((event) => event !== undefined && event.data.isMainFrame() &&
-          !this.publicWebAddress(event.data.getRequestUrl()))
-        .onProgressChange((event) => { this.webProgress = event.newProgress; })
-        .onPageBegin(() => { this.webProgress = 0; this.webLoading = true; this.webFailed = false; })
+          !publicWebAddress(event.data.getRequestUrl()))
+        .onProgressChange((event) => {
+          this.webProgress = event.newProgress;
+          if (this.webProgress >= 100) this.webLoading = false;
+        })
+        .onInterceptRequest((event) => {
+          if (event?.request.isMainFrame()) {
+            this.webProgress = 0;
+            this.webLoading = true;
+            this.webFailed = false;
+          }
+          return null;
+        })
+        .onRefreshAccessedHistory((event) => {
+          if (event.isMainFrame !== false) this.webDisplayedAddress = publicWebAddress(event.url);
+        })
         .onPageEnd(() => { this.webLoading = false; })
+        .onRenderExited(() => { this.webLoading = false; this.webFailed = true; })
         .onErrorReceive((event) => {
+          if (event?.request.isMainFrame()) { this.webLoading = false; this.webFailed = true; }
+        })
+        .onHttpErrorReceive((event) => {
           if (event?.request.isMainFrame()) { this.webLoading = false; this.webFailed = true; }
         })
     }.width('100%').height('100%').backgroundColor(this.themeBg)
@@ -1481,7 +1527,7 @@ export struct SourceMangaPage {
                 height: SheetSize.FIT_CONTENT,
                 title: { title: '章节筛选与排序' },
                 backgroundColor: this.themeBg
-              }))
+              }, 'sourceChapterFilters', () => { this.prefsOpen = false; }))
           }
           Button({ type: ButtonType.Circle }) {
             Shape() {
@@ -1514,12 +1560,22 @@ export struct SourceMangaPage {
                 .contentEndOffset(this.bottomInset)
                 .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
             }
-            Scroll(this.detailScroller) {
-              Column() {
-                if (!this.tabletLayout) this.content()
-                this.chapterContent()
-              }.width('100%')
-            }.layoutWeight(1).height('100%').align(Alignment.Top)
+            List({ scroller: this.detailScroller }) {
+              ListItem() {
+                Column() {
+                  if (!this.tabletLayout) this.content()
+                  this.chapterContent()
+                }.width('100%')
+              }
+              if (this.chapters.length > 0) {
+                LazyForEach(this.chapterRows, (chapter: ChapterSummary) => {
+                  ListItem() { this.chapterRow(chapter) }
+                }, (chapter: ChapterSummary) =>
+                  `${chapter.id}:${chapter.read}:${chapter.bookmark}:${chapter.downloaded}:${chapter.name}:${chapter.chapterNumber}:` +
+                  `${chapter.dateUpload ?? ''}:${chapter.scanlator ?? ''}:${this.displaysChapterNumber()}`)
+              }
+              ListItem() { Column().height(80) }
+            }.layoutWeight(1).height('100%').cachedCount(4)
               .contentEndOffset(this.selectionMode && this.selectedChapters.length > 0 ? 0 : this.bottomInset)
               .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
               .onDidScroll(() => {
@@ -1542,7 +1598,7 @@ export struct SourceMangaPage {
             compact: this.readButtonCompact,
             busy: this.busyChapter.length > 0,
             resume: this.savedChapterId.length > 0,
-            gripActive: !this.readerOpen && !this.webAddress && !this.coverPreviewOpen && !this.prefsOpen,
+            gripActive: this.open && !this.readerOpen && !this.webAddress && !this.coverPreviewOpen && !this.prefsOpen,
             onRead: (): void => {
               const chapter = this.nextChapter();
               if (chapter) this.openChapter(chapter);

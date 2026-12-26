@@ -23,19 +23,32 @@ function publicPath(address: string): string {
   return address.startsWith(DBM_CN_ORIGIN + '/') ? address.substring(DBM_CN_ORIGIN.length) : address;
 }
 
-export function readDbmCnDetails(document: HtmlDocument, remoteId: string, sourceId: string): SourceMangaDetails {
+export function dbmWorkUrl(remoteId: string): string {
   const path = publicPath(remoteId);
   if (!WORK.test(path)) throw new Error('DB Multiverse 官方中文作品地址无效');
+  return DBM_CN_ORIGIN + path;
+}
+
+export function dbmChapterUrl(remoteId: string, chapterRemoteId: string): string {
+  const work = WORK.exec(publicPath(remoteId));
+  const path = publicPath(chapterRemoteId);
+  const chapter = CHAPTER.exec(path);
+  if (!work || !chapter || work[1] !== chapter[1]) throw new Error('DB Multiverse 中文章目归属无效');
+  return DBM_CN_ORIGIN + path;
+}
+
+export function readDbmCnDetails(document: HtmlDocument, remoteId: string, sourceId: string): SourceMangaDetails {
+  const detailUrl = dbmWorkUrl(remoteId);
   const catalogUrl = DBM_CN_ORIGIN + '/cn/read.html';
   for (const card of document.selectAll('#dbm-reads .dbm-read')) {
     const link = querySelectorAll(card, 'a.illustration')[0];
-    if (!link || resolveUrl(catalogUrl, link.attr('href') ?? '') !== DBM_CN_ORIGIN + path) continue;
+    if (!link || resolveUrl(catalogUrl, link.attr('href') ?? '') !== detailUrl) continue;
     const title = collapseWhitespace(querySelectorAll(card, 'h3')[0]?.textContent() ?? '');
     const cover = querySelectorAll(link, 'img')[0]?.attr('src') ?? '';
     if (!title) break;
     return { remoteId, sourceId, title, coverUri: cover ? resolveUrl(catalogUrl, cover) : undefined,
       description: collapseWhitespace(card.children.find((node: HtmlNode): boolean => node.tag === 'div')?.textContent() ?? ''),
-      detailUrl: DBM_CN_ORIGIN + path };
+      detailUrl };
   }
   throw new Error('DB Multiverse 未找到官方中文作品');
 }
@@ -60,15 +73,14 @@ export function readDbmCnChapters(document: HtmlDocument, remoteId: string): Sou
 }
 
 export function readDbmCnPages(document: HtmlDocument, remoteId: string, chapterRemoteId: string): PageDescriptor[] {
-  const work = WORK.exec(publicPath(remoteId));
-  const chapter = CHAPTER.exec(publicPath(chapterRemoteId));
-  if (!work || !chapter || work[1] !== chapter[1]) throw new Error('DB Multiverse 中文章目归属无效');
+  const address = dbmChapterUrl(remoteId, chapterRemoteId);
+  const work = WORK.exec(publicPath(remoteId))?.[1];
   const pages: PageDescriptor[] = [];
   const seen = new Set<string>();
   for (const link of document.selectAll('.pageslist a[href]')) {
-    const path = publicPath(resolveUrl(DBM_CN_ORIGIN + publicPath(chapterRemoteId), link.attr('href') ?? ''));
+    const path = publicPath(resolveUrl(address, link.attr('href') ?? ''));
     const page = PAGE.exec(path);
-    if (!page || page[1] !== work[1] || seen.has(path)) continue;
+    if (!page || page[1] !== work || seen.has(path)) continue;
     seen.add(path);
     pages.push({ index: pages.length, url: DBM_CN_PAGE + path });
   }
@@ -83,7 +95,7 @@ export async function resolveDbmCnImage(address: string, cancellation?: RequestC
   if (!page) throw new Error('DB Multiverse 官方中文页地址无效');
   const view = DBM_CN_ORIGIN + path;
   const reply = await fetchText(new LegadoRequestSpec(view, 'GET', {}, ''), undefined,
-    (origin: string): boolean => origin === DBM_CN_ORIGIN);
+    (origin: string): boolean => origin === DBM_CN_ORIGIN, undefined, undefined, cancellation);
   cancellation?.throwIfCancelled();
   if (reply.url !== view) throw new Error('DB Multiverse 官方中文页重定向无效');
   const document = parseHtml(reply.body);

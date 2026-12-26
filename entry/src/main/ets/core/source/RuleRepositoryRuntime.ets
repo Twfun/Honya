@@ -1,12 +1,13 @@
 import http from '@ohos.net.http';
 import util from '@ohos.util';
 import { ArkDataSourceCatalog } from '../data/MihonDatabase';
-import { LegadoComicSource } from '../extension/LegadoRuleContracts';
+import { LegadoComicSource, readAllowedHosts } from '../extension/LegadoRuleContracts';
 import { sha256Hex } from '../platform/DocumentFile';
 import { InMemoryLegadoRuleStore, LegadoRuleStore, StoredLegadoSource } from './LegadoRuleStore';
 import { detectScript } from './LegadoSourceImporter';
 import { generateMihonSourceId } from './MihonSourceIdentity';
-import { compareRuleVersion, compileKazumiComicToLegado, deriveRepoSourceId, validateKazumiComicRule } from './KazumiRuleCompiler';
+import { assertRuleFormatSupported, compareRuleVersion, compileKazumiComicToLegado, deriveKazumiSiteSourceId, deriveRepoSourceId,
+  kazumiSiteKey, ruleFormatIssue, UnsupportedRuleFormatError, validateKazumiComicRule } from './KazumiRuleCompiler';
 import {
   compareRuleLanguage,
   formatRuleLanguageName,
@@ -23,9 +24,10 @@ import {
   RuleInstallState,
   RuleRepositoryRecord
 } from './RuleRepositoryModels';
-import { InMemoryRuleRepositoryStore, RuleRepositoryStore } from './RuleRepositoryStore';
+import { DetectedRuleFormats, InMemoryRuleRepositoryStore, KazumiRuleIdentity, RuleRepositoryStore } from './RuleRepositoryStore';
 import { InMemorySourceCatalog, SourceCatalog, SourceCatalogEntry } from './SourceCatalog';
-import { HopResponse, httpResponseHeader, isHttpRedirect, parseHttpUrl, requestHttpHop } from './rules/LegadoHttp';
+import { HopResponse, httpResponseHeader, HttpResponseError, HttpTransportError, IncompleteHttpTransferError, isHttpRedirect,
+  parseHttpUrl, requestHttpHop } from './rules/LegadoHttp';
 
 export type RuleRepoByteFetcher = (url: string, maxBytes: number) => Promise<Uint8Array>;
 export type RuleRepoDigestFn = (bytes: Uint8Array) => Promise<string>;
@@ -53,10 +55,38 @@ export interface RepoRuleLanguageCount {
   readonly count: number;
 }
 
+export interface RepoRuleCounts {
+  all: number;
+  updates: number;
+  installed: number;
+  available: number;
+}
+
 export interface RepoRuleFilterResult {
   readonly items: RepoRuleDisplayItem[];
   readonly sections: RepoRuleSection[];
   readonly availableLanguages: RepoRuleLanguageCount[];
+  readonly counts: RepoRuleCounts;
+}
+
+export interface RepoRuleUpdateResult {
+  readonly updated: number;
+  readonly errors: string[];
+}
+
+interface RulePayloadIssue {
+  readonly metadata: string;
+  readonly message: string;
+}
+
+function detectedFormatPayloadKey(meta: RemoteRuleMeta): string {
+  return JSON.stringify([meta.sha256, meta.schema, meta.baseUrl]);
+}
+
+interface KazumiIdentityIndex {
+  readonly subscriptions: Map<string, string>;
+  readonly sites: Map<string, string | null>;
+  readonly reserved: Set<string>;
 }
 
 function compareRuleNameIgnoreCase(a: string, b: string): number {
@@ -68,12 +98,16 @@ function compareRuleNameIgnoreCase(a: string, b: string): number {
   return a.localeCompare(b);
 }
 
+function repoRuleStateRank(item: RepoRuleDisplayItem): number {
+  return item.state === 'update_available' ? 0 : (item.state === 'installed' ? 1 : (item.compatibilityIssue ? 3 : 2));
+}
+
 export function sortRepoDisplayItems(items: ReadonlyArray<RepoRuleDisplayItem>): RepoRuleDisplayItem[] {
   return [...items].sort((a: RepoRuleDisplayItem, b: RepoRuleDisplayItem): number => {
-    const rankA: number = a.state === 'update_available' ? 0 : (a.state === 'installed' ? 1 : 2);
-    const rankB: number = b.state === 'update_available' ? 0 : (b.state === 'installed' ? 1 : 2);
+    const rankA = repoRuleStateRank(a);
+    const rankB = repoRuleStateRank(b);
     if (rankA !== rankB) return rankA - rankB;
-    if (rankA === 2) {
+    if (rankA >= 2) {
       const langCmp: number = compareRuleLanguage(a.meta.lang || 'all', b.meta.lang || 'all');
       if (langCmp !== 0) return langCmp;
     }
@@ -81,69 +115,72 @@ export function sortRepoDisplayItems(items: ReadonlyArray<RepoRuleDisplayItem>):
   });
 }
 
+export function matchesRepoRuleQuery(meta: RemoteRuleMeta, query: string): boolean {
+  return [meta.name, meta.id, meta.baseUrl, meta.description ?? '', meta.lang, formatRuleLanguageName(meta.lang)]
+    .some((field: string): boolean => field.toLowerCase().includes(query));
+}
+
+function repoRuleCandidates(items: ReadonlyArray<RepoRuleDisplayItem>, options: RepoRuleFilterOptions): RepoRuleDisplayItem[] {
+  const query = (options.query ?? '').trim().toLowerCase();
+  const repoUrl = (options.repoUrl ?? '').trim();
+  const warnings = new Set<RuleContentWarning>(options.enabledContentWarnings ?? ['safe', 'mixed']);
+  return items.filter((item: RepoRuleDisplayItem): boolean => {
+    if (repoUrl && item.repoUrl !== repoUrl) return false;
+    const warning = resolveRuleContentWarning(item.meta);
+    return warning !== 'nsfw' && warnings.has(warning) && (!query || matchesRepoRuleQuery(item.meta, query));
+  });
+}
+
+function repoRuleLanguage(item: RepoRuleDisplayItem): string {
+  return item.meta.lang.trim().toLowerCase() || 'all';
+}
+
+function filterRepoRuleLanguages(items: RepoRuleDisplayItem[], languages?: ReadonlyArray<string>): RepoRuleDisplayItem[] {
+  if (!languages || languages.length === 0) return items;
+  const allowed = new Set<string>(languages.map((lang: string): string => lang.trim().toLowerCase()));
+  return items.filter((item: RepoRuleDisplayItem): boolean => allowed.has(repoRuleLanguage(item)));
+}
+
 export function filterAndGroupRepoRules(
   items: ReadonlyArray<RepoRuleDisplayItem>,
   options: RepoRuleFilterOptions
 ): RepoRuleFilterResult {
-  const query: string = (options.query ?? '').trim().toLowerCase();
-  const stateFilter: RepoStateFilter = options.stateFilter ?? 'all';
-  const repoUrl: string = (options.repoUrl ?? '').trim();
-  const allowedWarnings: Set<RuleContentWarning> = new Set<RuleContentWarning>(
-    options.enabledContentWarnings !== undefined
-      ? options.enabledContentWarnings
-      : ['safe', 'mixed', 'nsfw']
-  );
-
-  const langCounts: Map<string, number> = new Map<string, number>();
-  for (const item of items) {
-    if (repoUrl && item.repoUrl !== repoUrl) continue;
-    const warning: RuleContentWarning = resolveRuleContentWarning(item.meta);
-    if (!allowedWarnings.has(warning)) continue;
-    if (query) {
-      const matchesName: boolean = item.meta.name.toLowerCase().includes(query);
-      const matchesId: boolean = item.meta.id.toLowerCase().includes(query);
-      const matchesBase: boolean = item.meta.baseUrl.toLowerCase().includes(query);
-      const matchesDesc: boolean = (item.meta.description ?? '').toLowerCase().includes(query);
-      if (!matchesName && !matchesId && !matchesBase && !matchesDesc) continue;
-    }
-    const langCode: string = (item.meta.lang || 'all').trim() || 'all';
-    langCounts.set(langCode, (langCounts.get(langCode) ?? 0) + 1);
+  const candidates = repoRuleCandidates(items, options);
+  const idsByLanguage = new Map<string, Set<string>>();
+  for (const item of candidates) {
+    const language = repoRuleLanguage(item);
+    const ids = idsByLanguage.get(language) ?? new Set<string>();
+    ids.add(item.sourceId);
+    idsByLanguage.set(language, ids);
   }
-
-  const availableLanguages: RepoRuleLanguageCount[] = Array.from(langCounts.entries())
-    .sort((a: [string, number], b: [string, number]): number => compareRuleLanguage(a[0], b[0]))
-    .map((entry: [string, number]): RepoRuleLanguageCount => ({
-      lang: entry[0],
-      label: formatRuleLanguageName(entry[0]),
-      count: entry[1]
+  const availableLanguages: RepoRuleLanguageCount[] = Array.from(idsByLanguage.keys()).sort(compareRuleLanguage)
+    .map((language: string): RepoRuleLanguageCount => ({
+      lang: language, label: formatRuleLanguageName(language), count: idsByLanguage.get(language)?.size ?? 0
     }));
 
-  const hasLangFilter: boolean = Boolean(options.enabledLanguages && options.enabledLanguages.length > 0);
-  const allowedLangs: Set<string> = new Set<string>(
-    (options.enabledLanguages ?? []).map((lang: string): string => lang.trim().toLowerCase())
-  );
-
-  const filtered: RepoRuleDisplayItem[] = [];
-  for (const item of items) {
-    if (repoUrl && item.repoUrl !== repoUrl) continue;
-    if (stateFilter === 'updates' && item.state !== 'update_available') continue;
-    if (stateFilter === 'installed' && item.state === 'not_installed') continue;
-    if (stateFilter === 'available' && item.state !== 'not_installed') continue;
-    const warning: RuleContentWarning = resolveRuleContentWarning(item.meta);
-    if (!allowedWarnings.has(warning)) continue;
-    const itemLang: string = ((item.meta.lang || 'all').trim() || 'all').toLowerCase();
-    if (hasLangFilter && !allowedLangs.has(itemLang)) continue;
-    if (query) {
-      const matchesName: boolean = item.meta.name.toLowerCase().includes(query);
-      const matchesId: boolean = item.meta.id.toLowerCase().includes(query);
-      const matchesBase: boolean = item.meta.baseUrl.toLowerCase().includes(query);
-      const matchesDesc: boolean = (item.meta.description ?? '').toLowerCase().includes(query);
-      if (!matchesName && !matchesId && !matchesBase && !matchesDesc) continue;
+  const bySource = new Map<string, RepoRuleDisplayItem>();
+  for (const item of filterRepoRuleLanguages(candidates, options.enabledLanguages)) {
+    const current = bySource.get(item.sourceId);
+    if (!current || repoRuleStateRank(item) < repoRuleStateRank(current) ||
+      (repoRuleStateRank(item) === repoRuleStateRank(current) && compareRuleVersion(item.meta.versionCode, item.meta.version,
+        current.meta.versionCode, current.meta.version) > 0)) {
+      bySource.set(item.sourceId, item);
     }
-    filtered.push(item);
   }
 
-  const sorted: RepoRuleDisplayItem[] = sortRepoDisplayItems(filtered);
+  const stateFilter = options.stateFilter ?? 'all';
+  const counts: RepoRuleCounts = { all: bySource.size, updates: 0, installed: 0, available: 0 };
+  const filtered: RepoRuleDisplayItem[] = [];
+  for (const item of bySource.values()) {
+    if (item.state === 'update_available') counts.updates += 1;
+    const state = item.state === 'not_installed' ? 'available' : 'installed';
+    if (state === 'available') counts.available += 1;
+    else counts.installed += 1;
+    if (stateFilter === 'all' || stateFilter === state ||
+      (stateFilter === 'updates' && item.state === 'update_available')) filtered.push(item);
+  }
+
+  const sorted = sortRepoDisplayItems(filtered);
   const updates: RepoRuleDisplayItem[] = [];
   const installed: RepoRuleDisplayItem[] = [];
   const availableByLang: Map<string, RepoRuleDisplayItem[]> = new Map<string, RepoRuleDisplayItem[]>();
@@ -154,7 +191,7 @@ export function filterAndGroupRepoRules(
     } else if (item.state === 'installed') {
       installed.push(item);
     } else {
-      const langCode: string = (item.meta.lang || 'all').trim() || 'all';
+      const langCode = repoRuleLanguage(item);
       const bucket: RepoRuleDisplayItem[] | undefined = availableByLang.get(langCode);
       if (bucket) {
         bucket.push(item);
@@ -168,7 +205,7 @@ export function filterAndGroupRepoRules(
   if (updates.length > 0) {
     sections.push({
       key: 'updates',
-      title: `可更新 (${updates.length})`,
+      title: `待更新 (${updates.length})`,
       kind: 'updates',
       items: updates
     });
@@ -194,7 +231,7 @@ export function filterAndGroupRepoRules(
     });
   }
 
-  return { items: sorted, sections, availableLanguages };
+  return { items: sorted, sections, availableLanguages, counts };
 }
 
 export interface RuleRepositoryRuntimeOptions {
@@ -207,14 +244,20 @@ export interface RuleRepositoryRuntimeOptions {
 }
 
 const MAX_REPO_REDIRECTS: number = 5;
-const TWFUN_RAW: string = 'https://raw.githubusercontent.com/Twfun/mihon-for-harmonyos-extebd/main/';
-const TWFUN_CDN: string = 'https://cdn.jsdelivr.net/gh/Twfun/mihon-for-harmonyos-extebd@main/';
-let cdnUntil: number = 0;
 
-class RepoNetworkError extends Error {}
+interface RuleRepoResponse {
+  readonly url: string;
+  readonly bytes: Uint8Array;
+}
 
-async function fetchBoundedBytes(targetUrl: string, maxBytes: number, quickConnect: boolean = false): Promise<Uint8Array> {
+interface DownloadedRuleIndex {
+  readonly index: RemoteRuleIndex;
+  readonly cachedJson: string;
+}
+
+async function fetchBoundedResponse(targetUrl: string, maxBytes: number): Promise<RuleRepoResponse> {
   let current: string = parseHttpUrl(targetUrl).href;
+  let retryIncomplete = true;
   for (let hops = 0; hops <= MAX_REPO_REDIRECTS; hops++) {
     let response: HopResponse;
     try {
@@ -224,11 +267,17 @@ async function fetchBoundedBytes(targetUrl: string, maxBytes: number, quickConne
         expectDataType: http.HttpDataType.ARRAY_BUFFER,
         usingCache: false,
         maxLimit: maxBytes,
-        connectTimeout: quickConnect ? 4000 : 10000,
-        readTimeout: quickConnect ? 6000 : 15000
+        connectTimeout: 10000,
+        readTimeout: 15000
       });
     } catch (error) {
-      throw new RepoNetworkError(error instanceof Error ? error.message : String(error));
+      if (!retryIncomplete || !(error instanceof IncompleteHttpTransferError)) {
+        throw error instanceof Error ? error : new Error(String(error));
+      }
+      retryIncomplete = false;
+      hops--;
+      await new Promise<void>((resolve: () => void) => { setTimeout(resolve, 250); });
+      continue;
     }
     if (isHttpRedirect(response.responseCode)) {
       if (hops === MAX_REPO_REDIRECTS) {
@@ -247,49 +296,35 @@ async function fetchBoundedBytes(targetUrl: string, maxBytes: number, quickConne
       continue;
     }
     if (response.responseCode < 200 || response.responseCode >= 300) {
-      const message = `请求规则仓库失败：HTTP ${response.responseCode}`;
-      if ([403, 408, 429, 451].includes(response.responseCode) || response.responseCode >= 500) {
-        throw new RepoNetworkError(message);
-      }
-      throw new Error(message);
+      throw new HttpResponseError(parseHttpUrl(current).origin, response);
     }
     if (response.result instanceof ArrayBuffer) {
       if (response.result.byteLength > maxBytes) {
         throw new Error(`规则文件超过安全大小上限（${Math.floor(maxBytes / 1024)} KB）`);
       }
-      return new Uint8Array(response.result);
+      return { url: current, bytes: new Uint8Array(response.result) };
     }
     if (typeof response.result === 'string') {
       const encoded: Uint8Array = new util.TextEncoder().encodeInto(response.result);
       if (encoded.byteLength > maxBytes) {
         throw new Error(`规则文件超过安全大小上限（${Math.floor(maxBytes / 1024)} KB）`);
       }
-      return encoded;
+      return { url: current, bytes: encoded };
     }
     throw new Error('规则仓库响应格式不是有效文本数据');
   }
   throw new Error('规则仓库重定向次数过多');
 }
 
-async function defaultFetchBoundedBytes(targetUrl: string, maxBytes: number,
-  allowRuleMirror: boolean = false): Promise<Uint8Array> {
-  const path = targetUrl.startsWith(TWFUN_RAW) ? targetUrl.substring(TWFUN_RAW.length) : '';
-  const index = /^index(?:\.min)?\.json$/.test(path);
-  const rule = allowRuleMirror && /^rules\/[a-zA-Z0-9._-]+\.json$/.test(path);
-  if (!index && !rule) return fetchBoundedBytes(targetUrl, maxBytes);
-  const preferCdn = rule && Date.now() < cdnUntil;
-  try {
-    const bytes = await fetchBoundedBytes(preferCdn ? TWFUN_CDN + path : targetUrl, maxBytes, !preferCdn);
-    if (index) cdnUntil = 0;
-    return bytes;
-  } catch (error) {
-    if (!preferCdn && !(error instanceof RepoNetworkError)) {
-      throw (error instanceof Error ? error : new Error(String(error)));
-    }
-    const bytes = await fetchBoundedBytes(preferCdn ? targetUrl : TWFUN_CDN + path, maxBytes);
-    cdnUntil = preferCdn ? 0 : Date.now() + 5 * 60 * 1000;
-    return bytes;
-  }
+async function defaultFetchBoundedBytes(targetUrl: string, maxBytes: number): Promise<Uint8Array> {
+  return (await fetchBoundedResponse(targetUrl, maxBytes)).bytes;
+}
+
+function canRetryRuleDownload(error: Error): boolean {
+  if (error instanceof HttpTransportError) return true;
+  if (!(error instanceof HttpResponseError)) return false;
+  const status = error.responseCode;
+  return (status >= 500 && status < 600) || [404, 408, 410].includes(status);
 }
 
 function decodeUtf8Text(bytes: Uint8Array): string {
@@ -305,12 +340,15 @@ function compileSingleLegadoRule(raw: Object, fallbackBaseUrl: string): LegadoCo
   const url: string = typeof fields['bookSourceUrl'] === 'string' && fields['bookSourceUrl'].trim()
     ? fields['bookSourceUrl'].trim()
     : fallbackBaseUrl;
-  parseHttpUrl(url);
+  const address = parseHttpUrl(url);
   if (detectScript(source)) {
     throw new Error('为安全起见，规则仓库暂不支持包含 JS 脚本的规则');
   }
+  const contentFormat = typeof fields['contentFormat'] === 'string' ? fields['contentFormat'].trim() || undefined : undefined;
+  const imageFormat = typeof fields['imageFormat'] === 'string' ? fields['imageFormat'].trim() || undefined : undefined;
+  assertRuleFormatSupported(address.origin, contentFormat, imageFormat);
   return {
-    bookSourceName: (source.bookSourceName ?? '').trim() || parseHttpUrl(url).host,
+    bookSourceName: (source.bookSourceName ?? '').trim() || address.host,
     bookSourceUrl: url,
     bookSourceGroup: source.bookSourceGroup,
     bookSourceComment: source.bookSourceComment,
@@ -323,6 +361,8 @@ function compileSingleLegadoRule(raw: Object, fallbackBaseUrl: string): LegadoCo
     ruleBookInfo: source.ruleBookInfo,
     ruleToc: source.ruleToc,
     ruleContent: source.ruleContent,
+    allowedHosts: readAllowedHosts(fields['allowedHosts'] ?? undefined),
+    contentFormat,
     iconUrl: typeof fields['iconUrl'] === 'string' && fields['iconUrl'].trim() ? fields['iconUrl'].trim() : undefined,
     enabled: true,
     lastUpdateTime: Date.now()
@@ -349,6 +389,11 @@ export class RuleRepositoryRuntime {
   private fetcher: RuleRepoByteFetcher = defaultFetchBoundedBytes;
   private sha256: RuleRepoDigestFn = sha256Hex;
   private ready: Promise<void> = Promise.resolve();
+  private repositoryWrites: Promise<void> = Promise.resolve();
+  private refreshing: Map<string, Promise<RuleRepositoryRecord>> = new Map();
+  private readonly subscriptionTokens = new Map<string, number>();
+  private readonly incompatiblePayloads = new Map<string, RulePayloadIssue>();
+  private nextSubscriptionToken: number = 0;
 
   configure(options: RuleRepositoryRuntimeOptions): void {
     this.store = options.store;
@@ -357,6 +402,9 @@ export class RuleRepositoryRuntime {
     this.onRuleChanged = options.onRuleChanged;
     this.fetcher = options.fetcher ?? defaultFetchBoundedBytes;
     this.sha256 = options.sha256 ?? sha256Hex;
+    this.refreshing.clear();
+    this.subscriptionTokens.clear();
+    this.incompatiblePayloads.clear();
   }
 
   setReadyPromise(promise: Promise<void>): void {
@@ -372,6 +420,21 @@ export class RuleRepositoryRuntime {
     return this.store.listRepositories();
   }
 
+  private writeRepository<T>(write: () => Promise<T>): Promise<T> {
+    const pending = this.repositoryWrites.then(write);
+    this.repositoryWrites = pending.then(() => {}, () => {});
+    return pending;
+  }
+
+  private async downloadIndex(url: string): Promise<DownloadedRuleIndex> {
+    const response: RuleRepoResponse = this.fetcher === defaultFetchBoundedBytes
+      ? await fetchBoundedResponse(url, MAX_REPO_INDEX_BYTES)
+      : { url, bytes: await this.fetcher(url, MAX_REPO_INDEX_BYTES) };
+    const text = decodeUtf8Text(response.bytes);
+    const index = parseRepositoryIndexJson(text, response.url);
+    return { index, cachedJson: response.url === url ? text : JSON.stringify(index) };
+  }
+
   async addRepository(rawUrl: string): Promise<RuleRepositoryRecord> {
     await this.waitUntilReady();
     const url: string = normalizeRepositoryUrl(rawUrl);
@@ -379,38 +442,43 @@ export class RuleRepositoryRuntime {
     if (existing) {
       throw new Error('该规则仓库已订阅');
     }
-    const bytes: Uint8Array = await this.fetcher(url, MAX_REPO_INDEX_BYTES);
-    const jsonText: string = decodeUtf8Text(bytes);
-    const parsed: RemoteRuleIndex = parseRepositoryIndexJson(jsonText, url);
+    const downloaded = await this.downloadIndex(url);
     const record: RuleRepositoryRecord = {
       url,
-      name: parsed.repoName,
+      name: downloaded.index.repoName,
       enabled: true,
       lastSyncedAt: Date.now(),
-      cachedIndexJson: jsonText
+      cachedIndexJson: downloaded.cachedJson
     };
-    await this.store.saveRepository(record);
-    await this.syncCatalogIcons(url, parsed);
+    await this.writeRepository(async (): Promise<void> => {
+      if (await this.store.getRepository(url)) throw new Error('该规则仓库已订阅');
+      await this.store.saveRepository(record);
+      await this.syncCatalogIcons(url, downloaded.index);
+    });
     return record;
   }
 
   private async syncCatalogIcons(indexUrl: string, index: RemoteRuleIndex): Promise<void> {
     const catalog: SourceCatalog = this.getCatalog();
     if (!catalog.updateIconUrl) return;
-    const storedByRuleId = new Map<string, string>();
+    let storedRules: StoredLegadoSource[];
     try {
-      const storedRules: StoredLegadoSource[] = await this.getRuleStore().list();
-      for (const rule of storedRules) {
-        if (rule.remoteRuleId && (!rule.repoUrl || rule.repoUrl === indexUrl)) {
-          storedByRuleId.set(rule.remoteRuleId, rule.sourceId);
-        }
-      }
-    } catch (_) {}
+      storedRules = await this.getRuleStore().list();
+    } catch (_) { return; }
+    const byId = new Map<string, StoredLegadoSource>();
+    const legacyByRuleId = new Map<string, StoredLegadoSource>();
+    for (const rule of storedRules) {
+      byId.set(rule.sourceId, rule);
+      if (!rule.repoUrl && rule.remoteRuleId) legacyByRuleId.set(rule.remoteRuleId, rule);
+    }
+    const bindings = this.rulesBySubscription(storedRules);
     for (const meta of index.rules) {
       if (!meta.iconUrl) continue;
-      const sourceId: string = storedByRuleId.get(meta.id) ?? deriveRepoSourceId(meta);
+      const rule = bindings.get(`${indexUrl}\n${meta.id}`) ?? legacyByRuleId.get(meta.id) ??
+        byId.get(deriveRepoSourceId(meta));
+      if (!rule || (rule.repoUrl && (rule.repoUrl !== indexUrl || rule.remoteRuleId !== meta.id))) continue;
       try {
-        await catalog.updateIconUrl(sourceId, meta.iconUrl);
+        await catalog.updateIconUrl(rule.sourceId, meta.iconUrl);
       } catch (_) {}
     }
   }
@@ -418,36 +486,46 @@ export class RuleRepositoryRuntime {
   async refreshRepository(rawUrl: string): Promise<RuleRepositoryRecord> {
     await this.waitUntilReady();
     const url: string = normalizeRepositoryUrl(rawUrl);
-    const existing: RuleRepositoryRecord | undefined = await this.store.getRepository(url);
-    if (!existing) {
+    const pending = this.refreshing.get(url);
+    if (pending) return pending;
+    const request: Promise<RuleRepositoryRecord> = this.fetchRepositoryRefresh(url,
+      (): boolean => this.refreshing.get(url) === request);
+    this.refreshing.set(url, request);
+    try {
+      return await request;
+    } finally {
+      if (this.refreshing.get(url) === request) this.refreshing.delete(url);
+    }
+  }
+
+  private async fetchRepositoryRefresh(url: string, isCurrent: () => boolean): Promise<RuleRepositoryRecord> {
+    if (!await this.store.getRepository(url)) {
       throw new Error('未找到对应的规则仓库');
     }
+    let downloaded: DownloadedRuleIndex | undefined;
+    let lastError: string | undefined;
     try {
-      const bytes: Uint8Array = await this.fetcher(url, MAX_REPO_INDEX_BYTES);
-      const jsonText: string = decodeUtf8Text(bytes);
-      const parsed: RemoteRuleIndex = parseRepositoryIndexJson(jsonText, url);
-      const updated: RuleRepositoryRecord = {
-        url,
-        name: parsed.repoName,
-        enabled: existing.enabled,
-        lastSyncedAt: Date.now(),
-        cachedIndexJson: jsonText
-      };
-      await this.store.saveRepository(updated);
-      await this.syncCatalogIcons(url, parsed);
-      return updated;
+      downloaded = await this.downloadIndex(url);
     } catch (error) {
-      const message: string = error instanceof Error ? error.message : String(error);
-      await this.store.saveRepository({
-        url: existing.url,
-        name: existing.name,
-        enabled: existing.enabled,
-        lastSyncedAt: existing.lastSyncedAt,
-        lastError: message,
-        cachedIndexJson: existing.cachedIndexJson
-      });
-      throw new Error(`同步仓库失败：${message}`);
+      lastError = error instanceof Error ? error.message : String(error);
     }
+    const updated = await this.writeRepository(async (): Promise<RuleRepositoryRecord> => {
+      const current = await this.store.getRepository(url);
+      if (!current || !isCurrent()) throw new Error('规则仓库订阅已移除或变更');
+      const record: RuleRepositoryRecord = {
+        url,
+        name: downloaded?.index.repoName ?? current.name,
+        enabled: current.enabled,
+        lastSyncedAt: downloaded ? Date.now() : current.lastSyncedAt,
+        lastError,
+        cachedIndexJson: downloaded?.cachedJson ?? current.cachedIndexJson
+      };
+      await this.store.saveRepository(record);
+      if (downloaded) await this.syncCatalogIcons(url, downloaded.index);
+      return record;
+    });
+    if (!downloaded) throw new Error(`同步仓库失败：${lastError ?? ''}`);
+    return updated;
   }
 
   async refreshAllEnabled(): Promise<string[]> {
@@ -457,6 +535,7 @@ export class RuleRepositoryRuntime {
     for (const repo of repos) {
       if (!repo.enabled) continue;
       try {
+        if (!(await this.store.getRepository(repo.url))?.enabled) continue;
         await this.refreshRepository(repo.url);
       } catch (error) {
         errors.push(`${repo.name}：${error instanceof Error ? error.message : String(error)}`);
@@ -468,21 +547,90 @@ export class RuleRepositoryRuntime {
   async setRepositoryEnabled(rawUrl: string, enabled: boolean): Promise<void> {
     await this.waitUntilReady();
     const url: string = normalizeRepositoryUrl(rawUrl);
-    const existing: RuleRepositoryRecord | undefined = await this.store.getRepository(url);
-    if (!existing) return;
-    await this.store.saveRepository({
-      url: existing.url,
-      name: existing.name,
-      enabled,
-      lastSyncedAt: existing.lastSyncedAt,
-      lastError: existing.lastError,
-      cachedIndexJson: existing.cachedIndexJson
+    await this.writeRepository(async (): Promise<void> => {
+      const existing = await this.store.getRepository(url);
+      if (!existing || existing.enabled === enabled) return;
+      await this.store.saveRepository({
+        url,
+        name: existing.name,
+        enabled,
+        lastSyncedAt: existing.lastSyncedAt,
+        lastError: existing.lastError,
+        cachedIndexJson: existing.cachedIndexJson
+      });
+      this.subscriptionTokens.delete(url);
     });
   }
 
   async removeRepository(rawUrl: string): Promise<void> {
     await this.waitUntilReady();
-    await this.store.removeRepository(normalizeRepositoryUrl(rawUrl));
+    const url = normalizeRepositoryUrl(rawUrl);
+    await this.writeRepository(async (): Promise<void> => {
+      await this.store.removeRepository(url);
+      this.refreshing.delete(url);
+      this.subscriptionTokens.delete(url);
+      for (const key of this.incompatiblePayloads.keys()) {
+        if (key.startsWith(`${url}\n`)) this.incompatiblePayloads.delete(key);
+      }
+    });
+  }
+
+  private rulesBySubscription(rules: StoredLegadoSource[]): Map<string, StoredLegadoSource> {
+    const bindings = new Map<string, StoredLegadoSource>();
+    for (const rule of rules) {
+      if (!rule.repoUrl || !rule.remoteRuleId) continue;
+      const key = `${rule.repoUrl}\n${rule.remoteRuleId}`;
+      const current = bindings.get(key);
+      if (!current || rule.updatedAt > current.updatedAt) bindings.set(key, rule);
+    }
+    return bindings;
+  }
+
+  private legadoRulesByAddress(rules: StoredLegadoSource[]): Map<string, StoredLegadoSource | null> {
+    const byAddress = new Map<string, StoredLegadoSource | null>();
+    for (const rule of rules) {
+      if (rule.schemaType === 'kazumi-comic-v1') continue;
+      try {
+        const address = normalizeRepositoryUrl(rule.baseUrl);
+        byAddress.set(address, byAddress.has(address) ? null : rule);
+      } catch (_) {}
+    }
+    return byAddress;
+  }
+
+  private async indexKazumiIdentities(stored: Map<string, StoredLegadoSource>,
+    catalog: Map<string, SourceCatalogEntry>): Promise<KazumiIdentityIndex> {
+    const subscriptions = new Map<string, string>();
+    const sites = new Map<string, string | null>();
+    const reserved = new Set<string>();
+    for (const key of catalog.keys()) reserved.add(key);
+    const aliases = await this.store.listKazumiRuleIdentities();
+    for (const rule of stored.values()) {
+      reserved.add(rule.sourceId);
+      if (rule.schemaType !== 'kazumi-comic-v1' || !rule.remoteRuleId) continue;
+      aliases.push({repoUrl: rule.repoUrl ?? '', ruleId: rule.remoteRuleId, sourceId: rule.sourceId,
+        lang: catalog.get(rule.sourceId)?.lang ?? 'all', baseUrl: rule.baseUrl});
+    }
+    for (const alias of aliases) {
+      reserved.add(alias.sourceId);
+      const active = stored.get(alias.sourceId);
+      if (active && active.schemaType !== 'kazumi-comic-v1') continue;
+      let site: string;
+      try { site = kazumiSiteKey(alias.ruleId, alias.lang, alias.baseUrl); } catch (_) { continue; }
+      if (alias.repoUrl) subscriptions.set(`${alias.repoUrl}\n${alias.ruleId}`, alias.sourceId);
+      const matching = sites.get(site);
+      sites.set(site, matching === undefined || matching === alias.sourceId ? alias.sourceId : null);
+    }
+    return { subscriptions, sites, reserved };
+  }
+
+  private kazumiSourceId(repoUrl: string, meta: RemoteRuleMeta, identities: KazumiIdentityIndex): string {
+    const binding = identities.subscriptions.get(`${repoUrl}\n${meta.id}`);
+    if (binding !== undefined) return binding;
+    const site = kazumiSiteKey(meta.id, meta.lang, meta.baseUrl);
+    const known = identities.sites.get(site);
+    if (known) return known;
+    return deriveKazumiSiteSourceId(site, identities.reserved);
   }
 
   async listAvailableRules(): Promise<RepoRuleDisplayItem[]> {
@@ -495,6 +643,13 @@ export class RuleRepositoryRuntime {
     for (const entry of catalogEntries) catalogById.set(entry.sourceId, entry);
     const storedById = new Map<string, StoredLegadoSource>();
     for (const rule of storedRules) storedById.set(rule.sourceId, rule);
+    const bindings = this.rulesBySubscription(storedRules);
+    const legadoByAddress = this.legadoRulesByAddress(storedRules);
+    const kazumi = await this.indexKazumiIdentities(storedById, catalogById);
+    const detected = new Map<string, DetectedRuleFormats>();
+    for (const record of await this.store.listDetectedRuleFormats()) {
+      detected.set(`${record.repoUrl}\n${record.ruleId}`, record);
+    }
 
     const items: RepoRuleDisplayItem[] = [];
     for (const repo of repos) {
@@ -506,9 +661,13 @@ export class RuleRepositoryRuntime {
         continue;
       }
       for (const meta of index.rules) {
-        const sourceId: string = deriveRepoSourceId(meta);
-        const cat: SourceCatalogEntry | undefined = catalogById.get(sourceId);
-        const stored: StoredLegadoSource | undefined = storedById.get(sourceId);
+        if (resolveRuleContentWarning(meta) === 'nsfw') continue;
+        const binding = bindings.get(`${repo.url}\n${meta.id}`);
+        const candidateId = meta.schema === 'legado-v3' ? deriveRepoSourceId(meta) : this.kazumiSourceId(repo.url, meta, kazumi);
+        const stored = binding ?? (meta.schema === 'legado-v3'
+          ? legadoByAddress.get(meta.baseUrl) : storedById.get(candidateId));
+        const sourceId = stored?.sourceId ?? candidateId;
+        const cat = catalogById.get(sourceId);
         let state: RuleInstallState = 'not_installed';
         if (cat && stored) {
           const cmp: number = compareRuleVersion(
@@ -519,6 +678,9 @@ export class RuleRepositoryRuntime {
           );
           state = cmp > 0 ? 'update_available' : 'installed';
         }
+        const compatibilityIssue = state === 'installed' ? undefined :
+          this.compatibilityIssue(repo.url, meta, detected.get(`${repo.url}\n${meta.id}`));
+        if (state === 'update_available' && compatibilityIssue) state = 'installed';
         items.push({
           repoUrl: repo.url,
           repoName: index.repoName,
@@ -527,49 +689,112 @@ export class RuleRepositoryRuntime {
           sourceId,
           installedVersion: stored?.version ?? cat?.version,
           installedVersionCode: stored?.versionCode,
-          enabled: cat ? cat.enabled : false
+          enabled: cat ? cat.enabled : false,
+          compatibilityIssue
         });
       }
     }
     return sortRepoDisplayItems(items);
   }
 
-  async updateAllPending(): Promise<number> {
-    const items: RepoRuleDisplayItem[] = await this.listAvailableRules();
-    const pending: RepoRuleDisplayItem[] = items.filter(
-      (item: RepoRuleDisplayItem): boolean => item.state === 'update_available'
-    );
-    let updated: number = 0;
-    let firstError: Error | null = null;
-    for (const item of pending) {
-      try {
-        await this.installOrUpdateRule(item.repoUrl, item.meta);
-        updated += 1;
-      } catch (error) {
-        if (!firstError) {
-          firstError = error instanceof Error ? error : new Error(String(error));
-        }
-      }
+  private compatibilityIssue(repoUrl: string, meta: RemoteRuleMeta, detected?: DetectedRuleFormats): string | undefined {
+    const observed = meta.sha256 && detected?.payloadKey === detectedFormatPayloadKey(meta) ? detected.formats : undefined;
+    const formats = meta.requiredFormats ?? observed;
+    if (formats) {
+      const issue = ruleFormatIssue(parseHttpUrl(meta.baseUrl).origin, formats.contentFormat, formats.imageFormat);
+      if (issue !== undefined) return issue;
     }
-    if (firstError && updated === 0) {
-      throw firstError;
-    }
-    return updated;
+    const cached = this.incompatiblePayloads.get(`${repoUrl}\n${meta.id}`);
+    return cached?.metadata === JSON.stringify(meta) ? cached.message : undefined;
   }
 
-  async installOrUpdateRule(repoUrl: string, meta: RemoteRuleMeta): Promise<RepoRuleDisplayItem> {
-    await this.waitUntilReady();
-    const safeIndexUrl: string = normalizeRepositoryUrl(repoUrl);
-    const safeRuleUrl: string = resolveSafeRepoRuleUrl(meta.ruleUrl, safeIndexUrl);
-    const bytes: Uint8Array = this.fetcher === defaultFetchBoundedBytes
-      ? await defaultFetchBoundedBytes(safeRuleUrl, MAX_SINGLE_RULE_BYTES, !!meta.sha256)
-      : await this.fetcher(safeRuleUrl, MAX_SINGLE_RULE_BYTES);
-
-    if (meta.sha256) {
-      const actualDigest: string = (await this.sha256(bytes)).toLowerCase();
-      if (actualDigest !== meta.sha256.toLowerCase()) {
-        throw new Error('规则校验失败：SHA-256 摘要不匹配');
+  async installListedRule(item: RepoRuleDisplayItem, allowMirror: boolean): Promise<RepoRuleDisplayItem> {
+    const meta = item.meta;
+    const expectedSourceId = item.state === 'update_available' ? item.sourceId : undefined;
+    try {
+      return await this.installOrUpdateRule(item.repoUrl, meta, expectedSourceId);
+    } catch (error) {
+      const failure = error instanceof Error ? error : new Error(String(error));
+      if (!allowMirror || !meta.sha256 || !canRetryRuleDownload(failure)) throw failure;
+      for (const mirror of await this.listAvailableRules()) {
+        const other = mirror.meta;
+        if (mirror.repoUrl === item.repoUrl || mirror.sourceId !== item.sourceId ||
+          mirror.state !== item.state || mirror.compatibilityIssue || other.ruleUrl === meta.ruleUrl || other.id !== meta.id ||
+          (meta.ruleUrl.startsWith('https://') && !other.ruleUrl.startsWith('https://')) ||
+          other.schema !== meta.schema || other.baseUrl !== meta.baseUrl || other.lang.toLowerCase() !== meta.lang.toLowerCase() ||
+          other.versionCode !== meta.versionCode || other.version !== meta.version || other.sha256 !== meta.sha256 ||
+          resolveRuleContentWarning(other) !== resolveRuleContentWarning(meta)) continue;
+        try {
+          return await this.installOrUpdateRule(mirror.repoUrl, other, expectedSourceId);
+        } catch (mirrorError) {
+          const mirrorFailure = mirrorError instanceof Error ? mirrorError : new Error(String(mirrorError));
+          if (!canRetryRuleDownload(mirrorFailure)) throw mirrorFailure;
+        }
       }
+      throw failure;
+    }
+  }
+
+  async updateAllPending(options: RepoRuleFilterOptions = {}): Promise<RepoRuleUpdateResult> {
+    const items = await this.listAvailableRules();
+    const candidates = filterRepoRuleLanguages(repoRuleCandidates(items, options), options.enabledLanguages);
+    const pending = candidates.filter((item: RepoRuleDisplayItem): boolean => item.state === 'update_available')
+      .sort((a: RepoRuleDisplayItem, b: RepoRuleDisplayItem): number =>
+        compareRuleVersion(b.meta.versionCode, b.meta.version, a.meta.versionCode, a.meta.version));
+    const bySource = new Map<string, RepoRuleDisplayItem[]>();
+    for (const item of pending) {
+      const group = bySource.get(item.sourceId);
+      if (!group) {
+        bySource.set(item.sourceId, [item]);
+      } else if (compareRuleVersion(item.meta.versionCode, item.meta.version,
+        group[0].meta.versionCode, group[0].meta.version) === 0) {
+        group.push(item);
+      }
+    }
+    let updated: number = 0;
+    const errors: string[] = [];
+    for (const candidates of bySource.values()) {
+      let failure: string | undefined;
+      for (const item of candidates) {
+        try {
+          await this.installOrUpdateRule(item.repoUrl, item.meta, item.sourceId);
+          updated += 1;
+          failure = undefined;
+          break;
+        } catch (error) {
+          failure = failure ?? `${item.meta.name}：${error instanceof Error ? error.message : String(error)}`;
+        }
+      }
+      if (failure !== undefined) errors.push(failure);
+    }
+    return { updated, errors };
+  }
+
+  async installOrUpdateRule(repoUrl: string, meta: RemoteRuleMeta,
+    expectedSourceId?: string): Promise<RepoRuleDisplayItem> {
+    await this.waitUntilReady();
+    if (resolveRuleContentWarning(meta) === 'nsfw') {
+      throw new Error('根据应用内容安全规范，不支持安装限制级规则');
+    }
+    const safeIndexUrl: string = normalizeRepositoryUrl(repoUrl);
+    let token: number = 0;
+    const repo = await this.writeRepository(async (): Promise<RuleRepositoryRecord> => {
+      const current = await this.store.getRepository(safeIndexUrl);
+      if (!current?.enabled) throw new Error('规则仓库已停用或移除');
+      this.requireIndexedRule(current, meta);
+      const detected = meta.sha256 && !meta.requiredFormats ? (await this.store.listDetectedRuleFormats(safeIndexUrl))
+        .find((record: DetectedRuleFormats): boolean => record.ruleId === meta.id) : undefined;
+      const issue = this.compatibilityIssue(safeIndexUrl, meta, detected);
+      if (issue) throw new Error(issue);
+      token = this.subscriptionTokens.get(safeIndexUrl) ?? ++this.nextSubscriptionToken;
+      this.subscriptionTokens.set(safeIndexUrl, token);
+      return current;
+    });
+    const safeRuleUrl: string = resolveSafeRepoRuleUrl(meta.ruleUrl, safeIndexUrl);
+    const expectedDigest = meta.sha256?.toLowerCase();
+    const bytes = await this.fetcher(safeRuleUrl, MAX_SINGLE_RULE_BYTES);
+    if (expectedDigest && (await this.sha256(bytes)).toLowerCase() !== expectedDigest) {
+      throw new Error('规则校验失败：SHA-256 摘要不匹配');
     }
 
     let rawJson: Object | null = null;
@@ -583,30 +808,112 @@ export class RuleRepositoryRuntime {
     }
 
     let compiled: LegadoComicSource;
-    let sourceId: string = deriveRepoSourceId(meta);
     let baseUrl: string = meta.baseUrl;
 
-    if (meta.schema === 'kazumi-comic-v1') {
-      const kazumiRule = validateKazumiComicRule(rawJson);
-      if (kazumiRule.id !== meta.id) {
-        throw new Error(`规则 id 不匹配（索引声明 ${meta.id}，实际为 ${kazumiRule.id}）`);
+    try {
+      if (meta.schema === 'kazumi-comic-v1') {
+        const kazumiRule = validateKazumiComicRule(rawJson);
+        if (kazumiRule.id !== meta.id) {
+          throw new Error(`规则 id 不匹配（索引声明 ${meta.id}，实际为 ${kazumiRule.id}）`);
+        }
+        if (kazumiRule.baseURL !== meta.baseUrl || kazumiRule.lang.toLowerCase() !== meta.lang.toLowerCase()) {
+          throw new Error('规则文件的站点或语言与仓库索引声明不一致');
+        }
+        const fields = rawJson as Record<string, Object | undefined>;
+        if ((meta.versionCode > 0 && fields['versionCode'] !== undefined && kazumiRule.versionCode !== meta.versionCode) ||
+          (meta.version !== '0.0.0' && fields['version'] !== undefined && kazumiRule.version !== meta.version)) {
+          throw new Error('规则文件的版本与仓库索引声明不一致');
+        }
+        compiled = compileKazumiComicToLegado(kazumiRule);
+        baseUrl = kazumiRule.baseURL;
+      } else {
+        compiled = compileSingleLegadoRule(rawJson, meta.baseUrl);
+        baseUrl = compiled.bookSourceUrl;
+        if (normalizeRepositoryUrl(baseUrl) !== meta.baseUrl) {
+          throw new Error('规则文件的站点与仓库索引声明不一致');
+        }
       }
-      compiled = compileKazumiComicToLegado(kazumiRule);
-      baseUrl = kazumiRule.baseURL;
-      sourceId = generateMihonSourceId(`repo-rule:${kazumiRule.id}`, kazumiRule.lang || 'all', 1);
-    } else if (meta.schema === 'legado-v3') {
-      compiled = compileSingleLegadoRule(rawJson, meta.baseUrl);
-      baseUrl = compiled.bookSourceUrl;
-      sourceId = generateMihonSourceId(baseUrl, 'legado', 1);
-    } else {
-      throw new Error(`不支持的规则协议版本：${meta.schema}`);
+      const formats = meta.requiredFormats;
+      if (formats && (formats.contentFormat !== compiled.contentFormat || formats.imageFormat !== compiled.imageFormat)) {
+        throw new Error('规则文件的解析格式与仓库索引声明不一致');
+      }
+    } catch (error) {
+      const failure = error instanceof Error ? error : new Error(String(error));
+      if (expectedDigest) {
+        await this.writeRepository(async (): Promise<void> => {
+          const current = await this.store.getRepository(safeIndexUrl);
+          if (!current?.enabled || this.subscriptionTokens.get(safeIndexUrl) !== token) return;
+          if (current.cachedIndexJson !== repo.cachedIndexJson) this.requireIndexedRule(current, meta);
+          this.incompatiblePayloads.set(`${safeIndexUrl}\n${meta.id}`, { metadata: JSON.stringify(meta), message: failure.message });
+          if (!meta.requiredFormats && failure instanceof UnsupportedRuleFormatError &&
+            failure.origin === parseHttpUrl(meta.baseUrl).origin) {
+            await this.store.saveDetectedRuleFormats({
+              repoUrl: safeIndexUrl,
+              ruleId: meta.id,
+              payloadKey: detectedFormatPayloadKey(meta),
+              formats: failure.formats
+            });
+          }
+        }).catch((): void => {});
+      }
+      throw failure;
     }
 
+    return this.writeRepository(async (): Promise<RepoRuleDisplayItem> => {
+      const current = await this.store.getRepository(safeIndexUrl);
+      if (!current?.enabled) throw new Error('规则仓库已停用或移除');
+      if (this.subscriptionTokens.get(safeIndexUrl) !== token) throw new Error('规则仓库订阅已变更，请重试');
+      if (current.cachedIndexJson !== repo.cachedIndexJson) this.requireIndexedRule(current, meta);
+      return this.saveRepositoryRule(safeIndexUrl, meta, compiled, baseUrl, expectedSourceId);
+    });
+  }
+
+  private requireIndexedRule(repo: RuleRepositoryRecord, selected: RemoteRuleMeta): void {
+    const index = parseRepositoryIndexJson(repo.cachedIndexJson ?? '', repo.url);
+    const current = index.rules.find((meta: RemoteRuleMeta): boolean => meta.id === selected.id);
+    if (!current || JSON.stringify(current) !== JSON.stringify(selected)) {
+      throw new Error('规则索引已变更，请刷新列表后重试');
+    }
+  }
+
+  private async saveRepositoryRule(safeIndexUrl: string, meta: RemoteRuleMeta, compiled: LegadoComicSource,
+    baseUrl: string, expectedSourceId?: string): Promise<RepoRuleDisplayItem> {
+    const storedRules = this.getRuleStore();
+    const records = await storedRules.list();
+    const binding = this.rulesBySubscription(records).get(`${safeIndexUrl}\n${meta.id}`);
+    const isLegado = meta.schema === 'legado-v3';
+    const addressMatch = isLegado && !binding ? this.legadoRulesByAddress(records).get(normalizeRepositoryUrl(baseUrl)) : undefined;
     const catalog: SourceCatalog = this.getCatalog();
     const existingEntries: SourceCatalogEntry[] = await catalog.list(false);
-    const previousEntry: SourceCatalogEntry | undefined = existingEntries.find(
-      (item: SourceCatalogEntry): boolean => item.sourceId === sourceId
-    );
+    const catalogById = new Map<string, SourceCatalogEntry>();
+    for (const entry of existingEntries) catalogById.set(entry.sourceId, entry);
+    const storedById = new Map<string, StoredLegadoSource>();
+    for (const rule of records) storedById.set(rule.sourceId, rule);
+    let sourceId = binding?.sourceId ?? addressMatch?.sourceId;
+    if (sourceId === undefined) {
+      if (isLegado) {
+        sourceId = generateMihonSourceId(baseUrl, 'legado', 1);
+      } else {
+        const identities = await this.indexKazumiIdentities(storedById, catalogById);
+        sourceId = this.kazumiSourceId(safeIndexUrl, meta, identities);
+        const legacyId = deriveRepoSourceId(meta);
+        if (!expectedSourceId && !identities.reserved.has(sourceId) && !identities.reserved.has(legacyId) &&
+          await this.store.hasLegacyBooksForOrigin?.(legacyId, meta.baseUrl)) sourceId = legacyId;
+      }
+    }
+    const previousEntry = catalogById.get(sourceId);
+    const previousRule = storedById.get(sourceId);
+    if (isLegado && !binding && !addressMatch && previousRule) {
+      throw new Error('同一图源标识已关联到其他地址');
+    }
+    if (expectedSourceId && (sourceId !== expectedSourceId || !previousEntry || !previousRule)) {
+      throw new Error('图源已卸载或变更');
+    }
+    if (previousRule && (expectedSourceId !== undefined || previousRule.repoUrl !== undefined) &&
+      compareRuleVersion(meta.versionCode, meta.version, previousRule.versionCode ?? 0,
+        previousRule.version ?? previousEntry?.version ?? '') <= 0) {
+      throw new Error('图源当前版本已达到或高于此次更新版本');
+    }
     const effectiveEnabled: boolean = previousEntry ? previousEntry.enabled : true;
 
     const record: StoredLegadoSource = {
@@ -634,11 +941,14 @@ export class RuleRepositoryRuntime {
       iconUrl: meta.iconUrl ?? compiled.iconUrl
     };
 
+    const identity: KazumiRuleIdentity | undefined = isLegado ? undefined :
+      {repoUrl: safeIndexUrl, ruleId: meta.id, lang: meta.lang, baseUrl, sourceId};
     if (catalog instanceof ArkDataSourceCatalog) {
-      await catalog.installRepoRule(entry, record);
+      await catalog.installRepoRule(entry, record, identity);
     } else {
-      await this.getRuleStore().save(record);
+      await storedRules.save(record);
       await catalog.register(entry);
+      if (identity && this.store instanceof InMemoryRuleRepositoryStore) this.store.rememberKazumiRule(identity);
     }
     this.onRuleChanged?.(sourceId);
 
@@ -656,6 +966,10 @@ export class RuleRepositoryRuntime {
 
   async uninstallRule(sourceId: string): Promise<void> {
     await this.waitUntilReady();
+    await this.writeRepository((): Promise<void> => this.removeInstalledRule(sourceId));
+  }
+
+  private async removeInstalledRule(sourceId: string): Promise<void> {
     const catalog: SourceCatalog = this.getCatalog();
     const rules: LegadoRuleStore = this.getRuleStore();
     if (catalog instanceof ArkDataSourceCatalog) {

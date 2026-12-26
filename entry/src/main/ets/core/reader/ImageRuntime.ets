@@ -5,7 +5,7 @@ import { sha256Hex } from '../platform/DocumentFile';
 import { PageDescriptor, ResolvedImageSource } from '../domain/Models';
 import { isManagedDownloadPath } from '../library/LibraryRepository';
 import { Api26ImageCache } from './Api26ImageCache';
-import { DirectImageSourceResolver, ImageSourceResolver } from './ImageSourceResolver';
+import { DirectImageSourceResolver, ImageSourceResolver, OnlineImageScope } from './ImageSourceResolver';
 import { nonEmptyFileSize, reusePath } from './PersistPolicy';
 import { CbzPage } from './CbzArchive';
 import { readDownloadedCbz } from './DownloadedCbz';
@@ -23,6 +23,7 @@ class RuntimeImageResolver implements PreloadImageResolver {
 
 class ImageRuntime {
   private downloadDir: string = '';
+  private cacheRoot: string = '';
   private resolver: ImageSourceResolver = new DirectImageSourceResolver();
   private cache: Api26ImageCache | undefined = undefined;
   private archiveKey: string = '';
@@ -30,7 +31,11 @@ class ImageRuntime {
   private preloader: ReaderPreloadQueue = new ReaderPreloadQueue(new RuntimeImageResolver(this), 2);
 
   configure(context: Context): void {
-    this.downloadDir = `${context.filesDir}/mihon-downloads`;
+    const downloadDir = `${context.filesDir}/mihon-downloads`;
+    if (this.cache && this.downloadDir === downloadDir && this.cacheRoot === context.cacheDir) return;
+    this.releaseArchive();
+    this.downloadDir = downloadDir;
+    this.cacheRoot = context.cacheDir;
     const cache: Api26ImageCache = new Api26ImageCache(context);
     this.cache = cache;
     this.resolver = cache;
@@ -57,46 +62,59 @@ class ImageRuntime {
     return this.cache ? this.cache.cacheSize() : 0;
   }
 
+  releaseArchive(): void {
+    this.archiveKey = '';
+    this.archivePages = undefined;
+  }
+
   async clearCache(): Promise<number> {
+    this.releaseArchive();
     return this.cache ? this.cache.clearCache() : 0;
   }
 
   async resolve(page: PageDescriptor, failedUrl?: string, skipLocal: boolean = false,
-    continueDownload?: () => Promise<boolean>, cancellation?: RequestCancellation): Promise<ResolvedImageSource> {
+    continueDownload?: () => Promise<boolean>, cancellation?: RequestCancellation,
+    sessionCache?: Api26ImageCache, onlineScope?: OnlineImageScope): Promise<ResolvedImageSource> {
+    const cache = sessionCache ?? this.cache;
     if (page.localUri && (page.localUri === page.url || (!skipLocal && page.localUri !== failedUrl))) {
       const path: string = page.localUri.startsWith('file://') ? page.localUri.substring(7) : page.localUri;
-      if (this.cache && path.endsWith('.cbz') && isManagedDownloadPath(path, `${this.downloadDir}/`)) {
+      if (cache && path.endsWith('.cbz') && isManagedDownloadPath(path, `${this.downloadDir}/`)) {
+        let archive: Promise<CbzPage[]> | undefined;
         try {
           const stat = await safeFileStat(path);
+          cancellation?.throwIfCancelled();
           if (!stat?.isFile()) throw new Error('离线归档不存在');
           const key = `${path}:${stat.size}:${stat.mtime}`;
           if (this.archiveKey !== key || !this.archivePages) {
             this.archiveKey = key;
             this.archivePages = readDownloadedCbz(path);
           }
-          const pageData = (await this.archivePages)[page.index];
+          archive = this.archivePages;
+          const pageData = (await archive)[page.index];
           if (!pageData) throw new Error('离线归档缺少页面');
           cancellation?.throwIfCancelled();
-          const extracted = await this.cache.cacheArchivePage(key, page.index, pageData.bytes);
-          if (extracted.url !== failedUrl) return extracted;
+          return await cache.cacheArchivePage(key, page.index, pageData.bytes, failedUrl, cancellation);
         } catch (_) {
-          if (this.archiveKey.startsWith(path + ':')) this.archivePages = undefined;
           cancellation?.throwIfCancelled();
+          if (archive && this.archivePages === archive) this.releaseArchive();
         }
-        const original: PageDescriptor = { index: page.index, url: page.url, headers: page.headers };
-        return this.cache.resolve(original, failedUrl, continueDownload, cancellation);
-      }
-      const stat = await safeFileStat(path);
-      let usable: boolean = false;
-      try { usable = stat !== undefined && stat.isFile() && stat.size > 0; } catch (_) { usable = false; }
-      if (usable) {
-        const localSource: ResolvedImageSource = { url: page.localUri, headers: page.headers, cacheKey: `local:${page.localUri}` };
-        return localSource;
+      } else {
+        const stat = await safeFileStat(path);
+        let usable: boolean = false;
+        try { usable = stat !== undefined && stat.isFile() && stat.size > 0; } catch (_) { usable = false; }
+        if (usable) {
+          const localSource: ResolvedImageSource = { url: page.localUri, headers: page.headers, cacheKey: `local:${page.localUri}` };
+          return localSource;
+        }
       }
     }
     // Never pass a stale localUri to the fallback resolver.
-    const original: PageDescriptor = { index: page.index, url: page.url, headers: page.headers };
-    return this.cache ? this.cache.resolve(original, failedUrl, continueDownload, cancellation) : this.resolver.resolve(original);
+    const original: PageDescriptor = page.ruleRevision === undefined ?
+      { index: page.index, url: page.url, headers: page.headers } :
+      { index: page.index, url: page.url, headers: page.headers, ruleRevision: page.ruleRevision };
+    if (cache) return cache.resolve(original, failedUrl, continueDownload, cancellation, onlineScope);
+    return onlineScope && original.url ? onlineScope(original, () => this.resolver.resolve(original), cancellation)
+      : this.resolver.resolve(original);
   }
 
   async downloadChapterFolder(mangaId: string, chapterFolder: string): Promise<string> {

@@ -1,9 +1,11 @@
 import { EmptyStateFace } from './components/EmptyStateFace';
 import { SearchKeyboardAvoidance } from './components/SearchKeyboardAvoidance';
 import { showPageAlert, openPageDialog, askPageDialog, hasPageDialog, pageSheetOptions } from './components/PageDialogs';
+import { syncMarkedReadFromPage } from './components/TrackingProgressPrompt';
 import { pageMotion, searchMotion } from './components/PageMotion';
 import i18n from '@ohos.i18n';
-import { AppDatePreferences, formatAppDate, readAppDatePreferences } from '../core/data/AppearancePreferences';
+import { AppDatePreferences, appTimeFormatter, DEFAULT_SYSTEM_TIME_DISPLAY, formatAppDate, localCalendarDay,
+  readAppDatePreferences, SystemTimeDisplay } from '../core/data/AppearancePreferences';
 import { common } from '@kit.AbilityKit';
 import { ManwaCoverImage } from './components/ManwaCoverImage';
 import { isManwaCoverUri } from '../core/source/ManwaPageFormat';
@@ -11,6 +13,7 @@ import preferences from '@ohos.data.preferences';
 import { listUpcomingUpdates, UpcomingUpdate } from '../core/data/ReleasePrediction';
 import { backDispatcher } from '../core/navigation/BackDispatcher';
 import { ChapterSummary, DownloadTask, LibraryCategory, UpdateItem } from '../core/domain/Models';
+import { chapterDownloadPercent } from '../core/reader/DownloadPolicy';
 import { LibraryRepository } from '../core/library/LibraryRepository';
 import { libraryRuntime } from '../core/data/LibraryRuntime';
 import { LibraryUpdateOutcome } from '../core/data/LibraryUpdateRuntime';
@@ -30,6 +33,10 @@ export struct UpdatesPage {
   homeTab: boolean = false;
   @Prop bottomSpacing: number = 0;
   @Prop emptyFaceVisit: number = 0;
+  @StorageProp('systemTimeDisplay') private systemTimeDisplay: SystemTimeDisplay = DEFAULT_SYSTEM_TIME_DISPLAY;
+  @StorageProp('appThemeOnPrimary') private themeOnPrimary: string = '#FFFFFF';
+  @StorageProp('appThemeSuccess') private themeSuccess: string = '#126735';
+  @StorageProp('appThemeError') private themeError: string = '#AD241D';
   @StorageProp('appThemeBg') private themeBg: string = '#FFFBFE';
   @StorageProp('appThemeSubtext') private themeSubtext: string = '#49454F';
   @StorageProp('appThemeText') private themeText: string = '#1D1B20';
@@ -42,8 +49,8 @@ export struct UpdatesPage {
   @Link readerTitle: string;
   onOpenManga: (mangaId: string) => void = (_: string): void => {};
   @State private calendarDatePreferences: AppDatePreferences = new AppDatePreferences();
-  @State private calendarToday: Date = new Date();
   @State private calendarFirstWeekday: number = 1;
+  @Prop @Watch('onLibraryUpdateChanged') libraryUpdateRevision: number = 0;
   @Prop calendarWide: boolean = false;
   @State private calendarOpen: boolean = false;
   @State private calendarDate: Date = new Date();
@@ -58,6 +65,7 @@ export struct UpdatesPage {
   @State private savingCalendarFilter: boolean = false;
   @State private lastCheckAt: number = 0;
   @State private updates: UpdateItem[] = [];
+  @State private filteredUpdates: UpdateItem[] = [];
   @State private query: string = '';
   private readonly searchKeyboard: SearchKeyboardAvoidance = new SearchKeyboardAvoidance();
   @State private filtersOpen: boolean = false;
@@ -74,9 +82,8 @@ export struct UpdatesPage {
   @State private refreshingUpdates: boolean = false;
   @State private submittingDownloads: boolean = false;
   @State private downloadNotice: string = '';
-  @State private updateDownloadTasks: DownloadTask[] = [];
-  private downloadStatusTimer: number = -1;
-  private readingDownloadStatus: boolean = false;
+  @StorageProp('downloadProgressTasks') @Watch('indexDownloads') private updateDownloadTasks: DownloadTask[] = [];
+  @State private tasksByChapter: Map<string, DownloadTask> = new Map();
   @State private filterError: string = '';
   @State private selecting: boolean = false;
   @State private selectedChapterIds: string[] = [];
@@ -88,8 +95,7 @@ export struct UpdatesPage {
 
   aboutToAppear(): void {
     backDispatcher.register('updates', (): boolean => this.handleBack());
-    this.refreshDownloadStatus();
-    this.downloadStatusTimer = setInterval(() => this.refreshDownloadStatus(), 1000);
+    this.indexDownloads();
     updatesPreferences.getHideExcludedScanlators().then((hidden: boolean) => {
       this.hideExcludedScanlators = hidden;
       this.filterReady = true;
@@ -103,9 +109,12 @@ export struct UpdatesPage {
 
   aboutToDisappear(): void {
     backDispatcher.remove('updates');
-    clearInterval(this.downloadStatusTimer);
-    this.downloadStatusTimer = -1;
+    this.refreshSequence++;
     if (this.pullRefreshTimer !== -1) clearTimeout(this.pullRefreshTimer);
+  }
+
+  private onLibraryUpdateChanged(): void {
+    this.refresh();
   }
 
   private onReaderOpenChanged(): void {
@@ -120,11 +129,14 @@ export struct UpdatesPage {
     try {
       const cutoff = new Date();
       cutoff.setMonth(cutoff.getMonth() - 3);
-      const items: UpdateItem[] = await this.repository.listUpdates(this.hideExcludedScanlators, cutoff.getTime());
+      const recentAfter = cutoff.getTime();
+      const schedule = await this.repository.getUpdateSchedule().catch(() => undefined);
+      const lastCheckAt = schedule?.lastCheckAt ?? 0;
+      const items: UpdateItem[] = await this.repository.listUpdates(this.hideExcludedScanlators, recentAfter, recentAfter);
       if (sequence === this.refreshSequence) {
         this.updates = items;
-        this.keepVisibleSelection();
-        this.loadLastCheckAt(sequence);
+        this.filterUpdates();
+        this.lastCheckAt = lastCheckAt;
       }
     } catch (_) {
       if (sequence === this.refreshSequence) this.loadError = '加载更新失败';
@@ -136,27 +148,18 @@ export struct UpdatesPage {
     }
   }
 
-  private async loadLastCheckAt(sequence: number): Promise<void> {
-    try {
-      const schedule = await this.repository.getUpdateSchedule();
-      if (sequence === this.refreshSequence) this.lastCheckAt = schedule.lastCheckAt;
-    } catch (_) {
-      // The chapter list can still be used if the last-check timestamp is unavailable.
-    }
-  }
-
   private dateHeading(timestamp: number): string {
-    if (!Number.isFinite(timestamp) || timestamp <= 0) return '日期未知';
     const date = new Date(timestamp);
-    const today = new Date();
-    if (date.toDateString() === today.toDateString()) return '今天';
-    today.setDate(today.getDate() - 1);
-    return date.toDateString() === today.toDateString() ? '昨天' : date.toLocaleDateString();
+    if (!Number.isFinite(date.getTime()) || timestamp <= 0) return '日期未知';
+    const elapsedDays = (this.systemTimeDisplay.today - localCalendarDay(date)) / 86400000;
+    if (elapsedDays === 0) return '今天';
+    if (elapsedDays === 1) return '昨天';
+    return formatAppDate(date, '', this.systemTimeDisplay);
   }
 
   private showDateHeading(item: UpdateItem, index: number): boolean {
     if (index === 0) return true;
-    const previous = this.visibleUpdates()[index - 1];
+    const previous = this.filteredUpdates[index - 1];
     return this.dateHeading(Number(item.dateFetch ?? 0)) !== this.dateHeading(Number(previous.dateFetch ?? 0));
   }
 
@@ -168,6 +171,7 @@ export struct UpdatesPage {
       await updatesPreferences.setHideExcludedScanlators(hidden);
       this.hideExcludedScanlators = hidden;
       this.updates = [];
+      this.filterUpdates();
       await this.refresh();
     } catch (_) {
       this.filterError = '保存扫描组筛选设置失败';
@@ -176,32 +180,17 @@ export struct UpdatesPage {
     }
   }
 
-  private visibleUpdates(): UpdateItem[] {
-    const value: string = this.query.trim().toLowerCase();
-    if (!value) return this.updates;
-    return this.updates.filter((item: UpdateItem): boolean => item.mangaTitle.toLowerCase().includes(value) || item.chapterName.toLowerCase().includes(value));
-  }
-
-  private async refreshDownloadStatus(): Promise<void> {
-    if (this.readingDownloadStatus) return;
-    this.readingDownloadStatus = true;
-    try {
-      this.updateDownloadTasks = await this.repository.listDownloadTasks();
-    } catch (_) {
-      // Keep the last known queue state during a transient read failure.
-    } finally {
-      this.readingDownloadStatus = false;
+  private indexDownloads(): void {
+    const tasks = new Map<string, DownloadTask>();
+    for (const task of this.updateDownloadTasks) {
+      if (task.state !== 'cancelled' && !tasks.has(task.chapterId)) tasks.set(task.chapterId, task);
     }
-  }
-
-  private downloadTask(item: UpdateItem): DownloadTask | undefined {
-    return this.updateDownloadTasks.find((task: DownloadTask) =>
-      task.chapterId === item.chapterId && task.state !== 'cancelled');
+    this.tasksByChapter = tasks;
   }
 
   private downloadActionLabel(item: UpdateItem, task?: DownloadTask): string {
     if (item.downloaded || task?.state === 'completed') return '已下载';
-    if (task?.state === 'running') return `下载中 ${task.completedPages}/${task.totalPages}`;
+    if (task?.state === 'running') return `下载中 ${chapterDownloadPercent(task)}%`;
     if (task?.state === 'queued') return '等待下载';
     if (task?.state === 'paused') return '继续下载';
     if (task?.state === 'failed') return '重试下载';
@@ -218,14 +207,16 @@ export struct UpdatesPage {
     } catch (_) {
       this.downloadNotice = cancel ? '取消下载失败' : '继续下载失败';
     } finally {
-      await this.refreshDownloadStatus();
+      downloadRuntime.refreshBookDownloadProgress();
       this.submittingDownloads = false;
     }
   }
 
   @Builder
   private rowDownloadGlyph(label: string) {
-    if (label.startsWith('下载中') || label === '等待下载') {
+    if (label.startsWith('下载中 ')) {
+      Text(label.substring(4)).fontSize(12).fontColor(this.themeSubtext)
+    } else if (label === '等待下载') {
       LoadingProgress().width(20).height(20).color(this.themeSubtext)
     } else {
       SymbolGlyph(label === '已下载' ? $r('sys.symbol.checkmark_circle_fill') :
@@ -303,7 +294,7 @@ export struct UpdatesPage {
         const chapter = chapters.get(item.chapterId);
         if (!chapter || chapter.downloaded || existing.has(chapter.id)) continue;
         try {
-          await downloadRuntime.enqueueChapter(item.mangaTitle, chapter, prioritize);
+          await downloadRuntime.enqueueChapter(item.mangaTitle, chapter, prioritize ? 'prioritize' : 'manual');
           submitted++;
         } catch (_) {
           failed++;
@@ -313,14 +304,17 @@ export struct UpdatesPage {
     } catch (_) {
       this.downloadNotice = '无法读取章节或下载队列';
     } finally {
-      await this.refreshDownloadStatus();
+      downloadRuntime.refreshBookDownloadProgress();
       this.submittingDownloads = false;
     }
   }
 
-  private keepVisibleSelection(): void {
+  private filterUpdates(): void {
+    const value = this.query.trim().toLowerCase();
+    this.filteredUpdates = value ? this.updates.filter((item: UpdateItem): boolean =>
+      item.mangaTitle.toLowerCase().includes(value) || item.chapterName.toLowerCase().includes(value)) : this.updates;
     if (this.selectedChapterIds.length === 0) return;
-    const visibleIds = new Set(this.visibleUpdates().map((item: UpdateItem) => item.chapterId));
+    const visibleIds = new Set(this.filteredUpdates.map((item: UpdateItem) => item.chapterId));
     this.selectedChapterIds = this.selectedChapterIds.filter((id: string): boolean => visibleIds.has(id));
   }
 
@@ -333,8 +327,6 @@ export struct UpdatesPage {
 
   private async loadCalendar(): Promise<void> {
     if (this.calendarLoading) return;
-    const now = new Date();
-    this.calendarToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
     this.calendarFirstWeekday = i18n.System.getFirstDayOfWeek() % 7;
     this.calendarOpen = true;
     this.calendarLoading = true;
@@ -450,7 +442,7 @@ export struct UpdatesPage {
     }
     const selected = new Set<string>(this.selectedChapterIds);
     if (fromLongPress && selected.size > 0) {
-      const items = this.visibleUpdates();
+      const items = this.filteredUpdates;
       const index = items.findIndex((item: UpdateItem): boolean => item.chapterId === chapterId);
       const first = items.findIndex((item: UpdateItem): boolean => selected.has(item.chapterId));
       let last = first;
@@ -468,7 +460,7 @@ export struct UpdatesPage {
   }
 
   private selectedUpdates(): UpdateItem[] {
-    return this.visibleUpdates().filter((item: UpdateItem): boolean => this.selectedChapterIds.includes(item.chapterId));
+    return this.filteredUpdates.filter((item: UpdateItem): boolean => this.selectedChapterIds.includes(item.chapterId));
   }
 
   private async bookmarkSelected(items: UpdateItem[], bookmark: boolean): Promise<void> {
@@ -476,8 +468,8 @@ export struct UpdatesPage {
     this.savingRead = true;
     this.readError = '';
     try {
-      await this.repository.runInTransaction(async () => {
-        for (const item of items) await this.repository.markChapterBookmarked(item.chapterId, bookmark);
+      await this.repository.runInTransaction(async (writer: LibraryRepository) => {
+        for (const item of items) await writer.markChapterBookmarked(item.chapterId, bookmark);
       });
       this.selectedChapterIds = [];
       this.selecting = false;
@@ -494,20 +486,7 @@ export struct UpdatesPage {
     this.savingRead = true;
     this.readError = '';
     try {
-      await this.repository.runInTransaction(async () => {
-        for (const item of items) {
-          const progress = await this.repository.getProgress(item.mangaId);
-          if (progress && progress.chapterId === item.chapterId && (progress.pageIndex > 0 || progress.scrollRatio > 0)) {
-            await this.repository.saveProgress({ mangaId: progress.mangaId, chapterId: progress.chapterId,
-              pageIndex: 0, scrollRatio: 0, updatedAt: progress.updatedAt });
-          }
-          const history = await this.repository.getChapterHistoryPosition(item.mangaId, item.chapterId);
-          if (history && history.pageIndex > 0) {
-            await this.repository.recordHistory(item.mangaId, item.chapterId, 0, history.readAt);
-          }
-          await this.repository.markChapterRead(item.chapterId, false);
-        }
-      });
+      await libraryRuntime.markChaptersUnread(items);
       this.selectedChapterIds = [];
       this.selecting = false;
       await this.refresh();
@@ -545,7 +524,7 @@ export struct UpdatesPage {
         this.selecting = false;
       }
       await this.refresh();
-      await this.refreshDownloadStatus();
+      downloadRuntime.refreshBookDownloadProgress();
     } catch (_) {
       this.downloadNotice = '无法删除所选章节的离线副本';
     } finally {
@@ -564,14 +543,16 @@ export struct UpdatesPage {
 
   private async markRead(chapterIds: string[]): Promise<void> {
     if (!this.filterReady || this.savingFilter || this.refreshingUpdates || this.savingRead || chapterIds.length === 0) return;
-    const unread = this.updates.filter((item: UpdateItem): boolean => !item.read && chapterIds.includes(item.chapterId))
-      .map((item: UpdateItem): string => item.chapterId);
+    const selected = new Set(chapterIds);
+    const marked = this.filteredUpdates.filter((item: UpdateItem): boolean => !item.read && selected.has(item.chapterId));
+    const unread = marked.map((item: UpdateItem): string => item.chapterId);
     this.savingRead = true;
     this.readError = '';
     try {
-      await this.repository.runInTransaction(async () => {
-        for (const id of chapterIds) await this.repository.markChapterRead(id, true);
+      await this.repository.runInTransaction(async (writer: LibraryRepository) => {
+        for (const id of unread) await writer.markChapterRead(id, true);
       });
+      syncMarkedReadFromPage(this.getUIContext(), marked.map((item: UpdateItem): string => item.mangaId), unread);
       await downloadRuntime.removeReadDownloads(unread, true);
       this.selecting = false;
       this.selectedChapterIds = [];
@@ -600,6 +581,7 @@ export struct UpdatesPage {
       this.outcomes = result.outcomes;
       this.checking = false;
       this.progressText = result.outcomes.length === 0 ? result.summary : '';
+      this.checkError = result.outcomes.length > 0 ? (result.recordError ?? '') : '';
       this.refresh();
     }).catch((error: Error) => {
       this.checking = false;
@@ -660,15 +642,13 @@ export struct UpdatesPage {
   }
 
   private upcomingDateLabel(date: Date): string {
-    const today = new Date();
-    const days = (Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()) -
-      Date.UTC(today.getFullYear(), today.getMonth(), today.getDate())) / 86400000;
+    const days = (localCalendarDay(date) - this.systemTimeDisplay.today) / 86400000;
     if (this.calendarDatePreferences.relative) {
       if (days === 0) return '今天';
       if (days > 0 && days <= 7) return `${days} 天后`;
       if (days < 0 && days > -7) return `${-days} 天前`;
     }
-    return formatAppDate(date, this.calendarDatePreferences.format);
+    return formatAppDate(date, this.calendarDatePreferences.format, this.systemTimeDisplay);
   }
 
   private calendarWeekdays(): string[] {
@@ -725,12 +705,12 @@ export struct UpdatesPage {
               Stack() {
                 Button({ type: ButtonType.Circle }) {
                   Stack({ alignContent: Alignment.Center }) {
-                    if (this.calendarDay(day).getTime() === this.calendarToday.getTime()) {
+                    if (localCalendarDay(this.calendarDay(day)) === this.systemTimeDisplay.today) {
                       Circle().width(34).height(34).fill(Color.Transparent).stroke(this.themeText).strokeWidth(1)
                         .hitTestBehavior(HitTestMode.None).accessibilityLevel('no')
                     }
                     Text(String(day)).fontSize(16).fontWeight(FontWeight.Medium)
-                      .fontColor(this.calendarDay(day).getTime() < this.calendarToday.getTime() ? this.themeSubtext : this.themeText)
+                      .fontColor(localCalendarDay(this.calendarDay(day)) < this.systemTimeDisplay.today ? this.themeSubtext : this.themeText)
                     if (this.calendarDayCount(day) > 0) {
                       Column() {
                         Row({ space: 2 }) {
@@ -751,7 +731,7 @@ export struct UpdatesPage {
             } else {
               Blank().layoutWeight(1)
             }
-          }, (day: number) => `${this.calendarDate.getMonth()}:${day}:${this.calendarToday.getTime()}:${this.calendarDayCount(day)}`)
+          }, (day: number) => `${this.calendarDate.getMonth()}:${day}:${this.systemTimeDisplay.today}:${this.calendarDayCount(day)}`)
         }.width('100%')
       }, (week: number[]) => `${this.calendarDate.getFullYear()}:${this.calendarDate.getMonth()}:${week[0]}`)
     }.width('100%').constraintSize({ maxWidth: 360 }).padding({ left: 12, right: 12, bottom: 8 })
@@ -761,7 +741,7 @@ export struct UpdatesPage {
   private upcomingDateHeading(group: UpcomingDateGroup) {
     Row({ space: 8 }) {
       Text(this.upcomingDateLabel(group.date)).fontSize(14).fontWeight(FontWeight.Medium)
-      Text(String(group.items.length)).fontSize(12).fontColor('#FFFFFF')
+      Text(String(group.items.length)).fontSize(12).fontColor(this.themeOnPrimary)
         .backgroundColor(this.themePrimary).borderRadius(10).padding({ left: 6, right: 6 })
     }.width('100%').padding(8)
   }
@@ -801,7 +781,7 @@ export struct UpdatesPage {
         Column() {
           Row() {
             Button() {
-              SymbolGlyph($r('sys.symbol.arrow_left')).fontSize(24).fontColor(['#1D1B20'])
+              SymbolGlyph($r('sys.symbol.arrow_left')).fontSize(24).fontColor([this.themeText])
             }
             .width(48).height(48).buttonStyle(ButtonStyleMode.TEXTUAL)
             .accessibilityText('返回').onClick(() => { this.handleBack(); })
@@ -820,7 +800,7 @@ export struct UpdatesPage {
               .onClick(() => { if (!hasPageDialog()) this.calendarFilters = true; })
               .bindSheet($$this.calendarFilters, this.calendarFilterSheet(), pageSheetOptions({
                 height: SheetSize.FIT_CONTENT, title: { title: '分类' }, backgroundColor: this.themeBg
-              }))
+              }, 'calendarFilters', () => { this.calendarFilters = false; }))
             Button() {
               SymbolGlyph($r('sys.symbol.questionmark_circle')).fontSize(22).fontColor([this.themeSubtext])
             }
@@ -829,10 +809,10 @@ export struct UpdatesPage {
           }
           .width('100%').height(56).padding({ left: 8, right: 8 })
           if (this.calendarGuideError.length > 0) {
-            Text(this.calendarGuideError).fontSize(13).fontColor('#B3261E')
+            Text(this.calendarGuideError).fontSize(13).fontColor(this.themeError)
           }
           if (this.calendarError.length > 0) {
-            Text(this.calendarError).fontSize(13).fontColor('#B3261E')
+            Text(this.calendarError).fontSize(13).fontColor(this.themeError)
             Button('重试').fontSize(12).onClick(() => { this.loadCalendar(); })
           }
           if (this.calendarLoading) {
@@ -858,7 +838,7 @@ export struct UpdatesPage {
                 }
                 if (this.filteredUpcoming().length === 0) {
                   ListItem() {
-                    Text('暂无预计更新').fontSize(16).fontColor('#6B7280')
+                    Text('暂无预计更新').fontSize(16).fontColor(this.themeSubtext)
                       .width('100%').textAlign(TextAlign.Center)
                   }
                 }
@@ -868,14 +848,14 @@ export struct UpdatesPage {
                       ListItem() {
                         Row({ space: 16 }) {
                           Stack() {
-                            Text(item.title.substring(0, 1)).fontColor('#6B7280')
+                            Text(item.title.substring(0, 1)).fontColor(this.themeSubtext)
                             if (isManwaCoverUri(item.coverUri)) {
                               ManwaCoverImage({ uri: item.coverUri ?? '', coverWidth: 56, coverHeight: 80,
                                 fallback: item.title.substring(0, 1) })
                             } else if (item.coverUri) {
                               Image(item.coverUri).width('100%').height('100%').objectFit(ImageFit.Cover)
                             }
-                          }.width(56).height(80).backgroundColor('#E5E7EB').borderRadius(4).clip(true)
+                          }.width(56).height(80).backgroundColor(this.themeCardBg).borderRadius(4).clip(true)
                           Text(item.title).fontSize(14).fontWeight(FontWeight.Medium).layoutWeight(1)
                             .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
                         }
@@ -898,7 +878,7 @@ export struct UpdatesPage {
           if (this.selecting || !this.homeTab) {
             Button() {
               SymbolGlyph(this.selecting ? $r('sys.symbol.xmark') : $r('sys.symbol.arrow_left'))
-                .fontSize(22).fontColor(['#49454F'])
+                .fontSize(22).fontColor([this.themeSubtext])
             }.width(48).height(48).buttonStyle(ButtonStyleMode.TEXTUAL)
               .accessibilityText(this.selecting ? '取消多选' : '返回')
               .onClick(() => { if (!this.handleBack()) this.open = false; })
@@ -912,7 +892,7 @@ export struct UpdatesPage {
               }.viewPort({ x: 0, y: 0, width: '24px', height: '24px' }).width(24).height(24)
             }.width(48).height(48).buttonStyle(ButtonStyleMode.TEXTUAL)
               .accessibilityText('全选').enabled(!this.savingRead)
-              .onClick(() => { this.selectedChapterIds = this.visibleUpdates().map((item: UpdateItem): string => item.chapterId); })
+              .onClick(() => { this.selectedChapterIds = this.filteredUpdates.map((item: UpdateItem): string => item.chapterId); })
             Button() {
               Shape() {
                 Path().commands('M3 3H15V5H3Z M3 5H5V15H3Z M6 13H15V15H6Z M13 6H15V13H13Z M9 9H11V19H21V21H9Z M19 9H21V19H19Z M11 9H19V11H11Z').fill(this.themeSubtext).strokeWidth(0)
@@ -920,7 +900,7 @@ export struct UpdatesPage {
             }.width(48).height(48).buttonStyle(ButtonStyleMode.TEXTUAL)
               .accessibilityText('反选').enabled(!this.savingRead)
               .onClick(() => {
-                this.selectedChapterIds = this.visibleUpdates().map((item: UpdateItem): string => item.chapterId)
+                this.selectedChapterIds = this.filteredUpdates.map((item: UpdateItem): string => item.chapterId)
                   .filter((id: string): boolean => !this.selectedChapterIds.includes(id));
                 this.selecting = this.selectedChapterIds.length > 0;
               })
@@ -964,24 +944,26 @@ export struct UpdatesPage {
         } else if (this.outcomes.length > 0) {
           Text(this.summary())
             .fontSize(13)
-            .fontColor(this.failures().length === this.outcomes.length ? '#B3261E' : '#15803D')
+            .fontColor(this.failures().length === this.outcomes.length ? this.themeError : this.themeSuccess)
             .width('calc(100% - 32vp)')
             .padding({ top: 10, bottom: 4 })
           ForEach(this.failures(), (item: LibraryUpdateOutcome) => {
             Text(`${item.title}：${item.error}`)
               .fontSize(12)
-              .fontColor('#B3261E')
+              .fontColor(this.themeError)
               .width('calc(100% - 32vp)')
               .padding(8)
-              .backgroundColor('#FEE2E2')
+              .backgroundColor(this.themeCardBg)
               .borderRadius(8)
               .margin({ bottom: 6 })
           }, (item: LibraryUpdateOutcome) => item.mangaId)
-        } else if (this.checkError.length > 0) {
-          Text(this.checkError).fontSize(13).fontColor('#B3261E').width('calc(100% - 32vp)')
-            .padding({ top: 10, bottom: 4 })
         } else if (this.progressText.length > 0) {
           Text(this.progressText).fontSize(13).fontColor(this.themeSubtext).width('calc(100% - 32vp)')
+        }
+
+        if (!this.checking && this.checkError.length > 0) {
+          Text(this.checkError).fontSize(13).fontColor(this.themeError).width('calc(100% - 32vp)')
+            .padding({ top: 10, bottom: 4 })
         }
 
         if (this.filtersOpen && !this.selecting) {
@@ -994,7 +976,7 @@ export struct UpdatesPage {
               .onSubmit(() => this.getUIContext().getFocusController().clearFocus())
               .onChange((value: string) => {
                 this.query = value;
-                this.keepVisibleSelection();
+                this.filterUpdates();
               })
             Row() {
               Text('隐藏已排除的扫描组').fontSize(13).layoutWeight(1)
@@ -1006,16 +988,17 @@ export struct UpdatesPage {
             .width('100%')
             Row() {
               Button('多选').fontSize(12).fontColor(this.themePrimary).buttonStyle(ButtonStyleMode.TEXTUAL)
-                .enabled(!this.savingRead && this.visibleUpdates().length > 0)
+                .enabled(!this.savingRead && this.filteredUpdates.length > 0)
                 .onClick(() => this.toggleSelection())
-              Button('全部已读').fontSize(12).fontColor(this.themePrimary).buttonStyle(ButtonStyleMode.TEXTUAL)
-                .enabled(this.filterReady && !this.savingFilter && !this.refreshingUpdates && !this.savingRead)
-                .onClick(() => { this.markRead(this.updates.filter((item: UpdateItem): boolean => !item.read).map((item: UpdateItem) => item.chapterId)); })
+              Button(this.query.trim() ? '筛选结果已读' : '全部已读').fontSize(12).fontColor(this.themePrimary).buttonStyle(ButtonStyleMode.TEXTUAL)
+                .enabled(this.filterReady && !this.savingFilter && !this.refreshingUpdates && !this.savingRead &&
+                  this.filteredUpdates.some((item: UpdateItem): boolean => !item.read))
+                .onClick(() => { this.markRead(this.filteredUpdates.map((item: UpdateItem) => item.chapterId)); })
               Button(this.submittingDownloads ? '正在提交下载…' : '下载筛选结果')
                 .fontSize(12).fontColor(this.themePrimary).buttonStyle(ButtonStyleMode.TEXTUAL)
                 .enabled(this.filterReady && !this.savingFilter && !this.refreshingUpdates &&
-                  !this.submittingDownloads && !this.savingRead && this.visibleUpdates().length > 0)
-                .onClick(() => { this.downloadUpdates(this.visibleUpdates()); })
+                  !this.submittingDownloads && !this.savingRead && this.filteredUpdates.length > 0)
+                .onClick(() => { this.downloadUpdates(this.filteredUpdates); })
             }
           }
           .width('100%').padding({ left: 16, right: 16, top: 8, bottom: 8 })
@@ -1023,7 +1006,7 @@ export struct UpdatesPage {
         }
 
         if (this.readError.length > 0) {
-          Text(this.readError).fontSize(13).fontColor('#B3261E').width('calc(100% - 32vp)')
+          Text(this.readError).fontSize(13).fontColor(this.themeError).width('calc(100% - 32vp)')
         }
 
         if (this.downloadNotice.length > 0) {
@@ -1031,11 +1014,11 @@ export struct UpdatesPage {
         }
 
         if (this.loadError.length > 0 && this.updates.length > 0) {
-          Text(this.loadError).fontSize(13).fontColor('#B3261E').width('calc(100% - 32vp)')
+          Text(this.loadError).fontSize(13).fontColor(this.themeError).width('calc(100% - 32vp)')
         }
 
         if (this.filterError.length > 0) {
-          Text(this.filterError).fontSize(13).fontColor('#B3261E').width('calc(100% - 32vp)')
+          Text(this.filterError).fontSize(13).fontColor(this.themeError).width('calc(100% - 32vp)')
         }
 
         if (this.initialLoading || (this.refreshingUpdates && this.updates.length === 0)) {
@@ -1054,11 +1037,11 @@ export struct UpdatesPage {
           .justifyContent(FlexAlign.Center)
         } else {
           Refresh({ refreshing: this.pullRefreshing }) {
-            if (this.visibleUpdates().length === 0) {
+            if (this.filteredUpdates.length === 0) {
               Scroll() {
                 Column() {
                   if (this.lastCheckAt > 0) {
-                    Text(`上次检查更新：${new Date(this.lastCheckAt).toLocaleString()}`)
+                    Text(`上次检查更新：${appTimeFormatter(this.systemTimeDisplay, true).format(this.lastCheckAt)}`)
                       .fontSize(12).fontColor(this.themeSubtext).width('100%')
                       .padding({ left: 16, right: 16, top: 12, bottom: 12 })
                   }
@@ -1075,11 +1058,11 @@ export struct UpdatesPage {
               List() {
                 if (this.lastCheckAt > 0) {
                   ListItem() {
-                    Text(`上次检查更新：${new Date(this.lastCheckAt).toLocaleString()}`)
+                    Text(`上次检查更新：${appTimeFormatter(this.systemTimeDisplay, true).format(this.lastCheckAt)}`)
                       .fontSize(12).fontColor(this.themeSubtext).padding({ left: 16, right: 16, top: 12, bottom: 12 })
                   }
                 }
-                ForEach(this.visibleUpdates(), (item: UpdateItem, index: number) => {
+                ForEach(this.filteredUpdates, (item: UpdateItem, index: number) => {
                   if (this.showDateHeading(item, index)) {
                     ListItem() {
                       Text(this.dateHeading(Number(item.dateFetch ?? 0))).fontSize(13).fontColor(this.themeSubtext)
@@ -1146,8 +1129,8 @@ export struct UpdatesPage {
                           .enabled(!this.savingRead)
                           .onClick(() => this.toggleChapterSelection(item.chapterId))
                       } else {
-                        this.rowDownloadAction(item, this.downloadTask(item),
-                          this.downloadActionLabel(item, this.downloadTask(item)))
+                        this.rowDownloadAction(item, this.tasksByChapter.get(item.chapterId),
+                          this.downloadActionLabel(item, this.tasksByChapter.get(item.chapterId)))
                       }
                     }
                     .width('100%')
@@ -1155,7 +1138,7 @@ export struct UpdatesPage {
                     .padding({ left: 16, right: 16 })
                     .backgroundColor(this.selectedChapterIds.includes(item.chapterId) ? this.themePrimaryContainer : Color.Transparent)
                   }
-                }, (item: UpdateItem, index: number) => `${item.chapterId}:${this.showDateHeading(item, index)}:${item.dateFetch ?? ''}:${item.read}:${item.bookmark}:${item.lastPageRead}:${this.downloadActionLabel(item, this.downloadTask(item))}:${this.selecting}:${this.selectedChapterIds.includes(item.chapterId)}`)
+                }, (item: UpdateItem, index: number) => `${item.chapterId}:${item.chapterName}:${item.mangaTitle}:${item.coverUri ?? ''}:${this.showDateHeading(item, index)}:${item.dateFetch ?? ''}:${item.read}:${item.bookmark}:${item.lastPageRead}:${this.downloadActionLabel(item, this.tasksByChapter.get(item.chapterId))}:${this.selecting}:${this.selectedChapterIds.includes(item.chapterId)}`)
               }
               .width('100%')
               .contentEndOffset(this.selecting && this.selectedChapterIds.length > 0 ? 0 : this.bottomSpacing)
@@ -1190,7 +1173,8 @@ export struct UpdatesPage {
                 Button(`标记所选已读（${this.selectedChapterIds.length}）`).fontSize(12)
                   .onClick(() => { this.markRead(this.selectedChapterIds); })
               }
-              if (this.selectedUpdates().some((item: UpdateItem): boolean => item.read || item.lastPageRead > 0)) {
+              if (this.selectedUpdates().some((item: UpdateItem): boolean =>
+                item.read || item.lastPageRead > 0 || item.hasPageOffset)) {
                 Button('标记未读').fontSize(12).onClick(() => { this.markSelectedUnread(this.selectedUpdates()); })
               }
               if (this.selectedUpdates().some((item: UpdateItem): boolean => !item.downloaded)) {

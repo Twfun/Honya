@@ -7,6 +7,10 @@ export const HYRULE_ORIGIN: string = 'https://historyofhyrule.com';
 const PUBLICATION: RegExp = /^\/publications\/([a-z0-9_-]+)(?:\/(?:[a-z0-9_.-]+\.html)?)?$/i;
 const NUMBERED_IMAGE: RegExp = /^(\d{1,6})([a-z]?)\.(jpe?g|png|gif)$/i;
 
+export function isHyruleIndex(path: string): boolean {
+  return /^\/publications\/(?:manga|doujinshi|comics|4koma|book|zines|guide|misc)_index\.php$/.test(path);
+}
+
 function publicationPath(base: string, link: string): string {
   const address: string = resolveUrl(base, link).replace(/^https?:\/\/(?:www\.)?historyofhyrule\.com\//, HYRULE_ORIGIN + '/');
   if (originOf(address) !== HYRULE_ORIGIN) return '';
@@ -42,7 +46,8 @@ export function readHyruleCatalog(document: HtmlDocument, address: string, sourc
     const title: string = collapseWhitespace(nextElement(row)?.textContent() ?? '');
     if (!title) continue;
     const coverUri: string = resolveUrl(address, cover.attr('src') ?? '').replace(/^http:\/\/historyofhyrule\.com\//, HYRULE_ORIGIN + '/');
-    works.set(remoteId, { remoteId, sourceId, title, coverUri, detailUrl: HYRULE_ORIGIN + remoteId + 'index.html' });
+    works.set(remoteId, { remoteId, sourceId, title, coverUri: originOf(coverUri) === HYRULE_ORIGIN ? coverUri : undefined,
+      detailUrl: HYRULE_ORIGIN + remoteId + 'index.html' });
   }
   return Array.from(works.values());
 }
@@ -90,7 +95,8 @@ export function readHyruleChapters(document: HtmlDocument, remoteId: string): So
   const version: HtmlNode | undefined = document.selectAll('#info p strong').find((node: HtmlNode): boolean =>
     /\bversion\b/i.test(node.textContent()));
   const title: string = collapseWhitespace(version?.textContent() ?? '').replace(/^(?:The|An)\s+|[!.]+$/g, '');
-  const chapters: SourceChapter[] = [{ remoteId, name: title || '出版物', chapterNumber: 1, url: address }];
+  const chapters: SourceChapter[] = hasHyruleReader(document, remoteId) ?
+    [{ remoteId, name: title || '出版物', chapterNumber: 1, url: address }] : [];
   const seen: Set<string> = new Set<string>([remoteId]);
   for (const link of document.selectAll('a[href]')) {
     if (querySelectorAll(link, 'img[src*="/extras/flags/"]').length === 0) continue;
@@ -102,6 +108,19 @@ export function readHyruleChapters(document: HtmlDocument, remoteId: string): So
       url: hyrulePublicationUrl(path) });
   }
   return chapters;
+}
+
+export function hasHyruleReader(document: HtmlDocument, remoteId: string): boolean {
+  const address = hyrulePublicationUrl(remoteId);
+  const base = HYRULE_ORIGIN + remoteId;
+  for (const link of document.selectAll('a[href]')) {
+    const resolved = resolveUrl(address, link.attr('href') ?? '');
+    if (!resolved.startsWith(base)) continue;
+    const path = resolved.substring(base.length);
+    if (path === 'pages/pages.zip' ||
+      (/^\d{1,6}[a-z]?\.html$/i.test(path) && querySelectorAll(link, 'img[alt=Next]').length > 0)) return true;
+  }
+  return false;
 }
 
 interface HyrulePageFile {

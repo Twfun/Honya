@@ -1,6 +1,7 @@
 export const PANEL_MOTION_MS: number = 200;
 export const SHEET_EXIT_MS: number = 320;
 export const SHEET_RESIZE_MOTION: AnimateParam = { duration: 260, curve: Curve.EaseInOut };
+export const SEARCH_RESULT_MOTION: AnimateParam = { duration: 180, curve: Curve.Friction };
 export const TAB_MOTION_MS: number = 240;
 
 export function tabContentOffset(index: number, from: number, to: number, progress: number): string {
@@ -26,6 +27,14 @@ export function searchMotion(): TransitionEffect {
       .animation({ duration: 200, curve: Curve.Friction }),
     TransitionEffect.translate({ y: -4 }).combine(TransitionEffect.opacity(0))
       .animation({ duration: 150, curve: Curve.EaseIn })
+  );
+}
+
+export function searchResultMotion(): TransitionEffect {
+  return TransitionEffect.asymmetric(
+    TransitionEffect.translate({ y: 5 }).combine(TransitionEffect.opacity(0))
+      .animation(SEARCH_RESULT_MOTION),
+    TransitionEffect.IDENTITY
   );
 }
 

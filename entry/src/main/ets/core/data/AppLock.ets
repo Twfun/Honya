@@ -1,8 +1,9 @@
 import { Context } from '@kit.AbilityKit';
 import preferences from '@ohos.data.preferences';
 import systemDateTime from '@ohos.systemDateTime';
-import cryptoFramework from '@ohos.security.cryptoFramework';
 import userAuth from '@ohos.userIAM.userAuth';
+import { createAuthChallenge } from '../platform/PlatformCrypto';
+import { screenPrivacy } from './ScreenPrivacy';
 
 const LOCK_ENABLED: string = 'use_biometric_lock';
 const LOCK_DELAY: string = 'lock_app_after';
@@ -15,6 +16,8 @@ class AppLock {
   private store?: preferences.Preferences;
   private initialized: boolean = false;
   private ready: boolean = false;
+  private windowGeneration: number = 0;
+  private previewInactive: boolean = false;
   private foreground: boolean = false;
   private enabled: boolean = false;
   private delay: number = 0;
@@ -23,15 +26,22 @@ class AppLock {
   private authenticating: boolean = false;
   private authBackgrounded: boolean = false;
   private cancelAuthentication?: () => void;
+  private preferenceChange?: Promise<boolean>;
 
   async initialize(context: Context): Promise<void> {
+    const generation = ++this.windowGeneration;
     this.context = context;
     this.initialized = false;
+    this.cancelAuthentication?.();
     this.publish();
     try {
+      if (this.preferenceChange) await this.preferenceChange.catch(() => {});
+      if (generation !== this.windowGeneration) return;
       const store = await preferences.getPreferences(context, { name: 'security' });
-      this.enabled = await store.get(LOCK_ENABLED, false) === true;
+      const enabled = await store.get(LOCK_ENABLED, false) === true;
       const delay = await store.get(LOCK_DELAY, 0);
+      if (generation !== this.windowGeneration) return;
+      this.enabled = enabled;
       this.delay = typeof delay === 'number' && APP_LOCK_DELAYS.includes(delay) ? delay : 0;
       this.store = store;
       this.locked = this.enabled;
@@ -40,17 +50,25 @@ class AppLock {
       AppStorage.setOrCreate('appLockError', '');
       this.publish();
     } catch (_) {
-      AppStorage.setOrCreate('appLockError', '无法读取应用锁设置');
+      if (generation === this.windowGeneration) AppStorage.setOrCreate('appLockError', '无法读取应用锁设置');
     }
   }
 
   setWindowReady(ready: boolean): void {
     this.ready = ready;
     if (!ready) {
+      this.windowGeneration++;
+      this.initialized = false;
       this.authBackgrounded = false;
       this.cancelAuthentication?.();
+      this.publish();
     }
     if (ready && this.foreground) this.unlock();
+  }
+
+  setPreviewInactive(inactive: boolean): void {
+    this.previewInactive = inactive;
+    this.publishPreview();
   }
 
   onForeground(): void {
@@ -58,7 +76,7 @@ class AppLock {
     const returningFromAuth = this.authBackgrounded;
     this.authBackgrounded = false;
     if (this.backgroundAt !== undefined) {
-      if (this.delay >= 0 && (this.delay === 0 || this.uptime() - this.backgroundAt >= this.delay * 60_000)) {
+      if (this.enabled && this.delay >= 0 && (this.delay === 0 || this.uptime() - this.backgroundAt >= this.delay * 60_000)) {
         this.locked = true;
       }
       this.backgroundAt = undefined;
@@ -70,7 +88,7 @@ class AppLock {
   onBackground(): void {
     this.foreground = false;
     if (this.authenticating) this.authBackgrounded = true;
-    if (this.enabled && !this.locked && !this.authenticating) this.backgroundAt = this.uptime();
+    if (!this.locked && !this.authenticating && this.backgroundAt === undefined) this.backgroundAt = this.uptime();
     this.publish();
   }
 
@@ -78,35 +96,70 @@ class AppLock {
   getDelay(): number { return this.delay; }
   isSupported(): boolean { return this.authTypes().length > 0; }
 
-  async setEnabled(enabled: boolean): Promise<boolean> {
-    const store = this.store;
-    if (!this.initialized || !store || this.locked || !await this.authenticate('确认更改应用锁')) return false;
-    await store.put(LOCK_ENABLED, enabled);
-    await store.flush();
-    this.enabled = enabled;
-    this.locked = false;
-    this.backgroundAt = undefined;
-    this.publish();
-    return true;
+  setEnabled(enabled: boolean): Promise<boolean> {
+    return this.changeLockPreference(LOCK_ENABLED, enabled, '确认更改应用锁');
   }
 
-  async setDelay(delay: number): Promise<boolean> {
+  setDelay(delay: number): Promise<boolean> {
+    if (!this.enabled || !APP_LOCK_DELAYS.includes(delay)) return Promise.resolve(false);
+    return this.changeLockPreference(LOCK_DELAY, delay, '确认更改锁定时间');
+  }
+
+  private changeLockPreference(key: string, value: boolean | number, title: string): Promise<boolean> {
     const store = this.store;
-    if (!store || !this.enabled || this.locked || !APP_LOCK_DELAYS.includes(delay) ||
-      !await this.authenticate('确认更改锁定时间')) return false;
-    await store.put(LOCK_DELAY, delay);
-    await store.flush();
-    this.delay = delay;
-    return true;
+    if (!this.ready || !this.initialized || !store || this.locked || this.preferenceChange) return Promise.resolve(false);
+    const generation = this.windowGeneration;
+    const previous = typeof value === 'boolean' ? this.enabled : this.delay;
+    const change = this.authenticate(title).then(async (accepted: boolean): Promise<boolean> => {
+      if (!accepted || generation !== this.windowGeneration || this.locked) return false;
+      await this.saveLockPreference(store, key, value, previous);
+      if (generation === this.windowGeneration) {
+        if (typeof value === 'boolean') {
+          this.enabled = value;
+          if (!value) {
+            this.locked = false;
+            this.backgroundAt = undefined;
+          }
+          this.publish();
+        } else {
+          this.delay = value;
+        }
+      }
+      return true;
+    });
+    this.preferenceChange = change;
+    return change.finally(() => { this.preferenceChange = undefined; });
+  }
+
+  private async saveLockPreference(store: preferences.Preferences, key: string,
+    value: boolean | number, previous: boolean | number): Promise<void> {
+    try {
+      await store.put(key, value);
+      await store.flush();
+    } catch (error) {
+      try {
+        store.putSync(key, previous);
+        await store.flush();
+      } catch (_) {}
+      throw new Error(error instanceof Error ? error.message : String(error));
+    }
   }
 
   async unlock(): Promise<void> {
     if (!this.ready || !this.foreground || this.authenticating) return;
-    if (!this.initialized && this.context) await this.initialize(this.context);
+    if (!this.initialized && this.context) {
+      const initialization = this.initialize(this.context);
+      const generation = this.windowGeneration;
+      await initialization;
+      if (generation !== this.windowGeneration) return;
+    }
     if (!this.ready || !this.foreground || !this.initialized || !this.enabled || !this.locked || this.authenticating) return;
+    const generation = this.windowGeneration;
     AppStorage.setOrCreate('appLockError', '');
     try {
-      if (!await this.authenticate('解锁 Honya')) {
+      const accepted = await this.authenticate('解锁 Honya');
+      if (generation !== this.windowGeneration) return;
+      if (!accepted) {
         AppStorage.setOrCreate('appLockError', '认证未完成');
         return;
       }
@@ -114,12 +167,23 @@ class AppLock {
       this.backgroundAt = undefined;
       this.publish();
     } catch (error) {
-      AppStorage.setOrCreate('appLockError', error instanceof Error ? error.message : '系统认证失败');
+      if (generation === this.windowGeneration) {
+        AppStorage.setOrCreate('appLockError', error instanceof Error ? error.message : '系统认证失败');
+      }
     }
   }
 
   private publish(): void {
+    this.publishPreview();
     AppStorage.setOrCreate('appLockBlocked', !this.initialized || (this.enabled && (this.locked || !this.foreground)));
+  }
+
+  private publishPreview(): void {
+    const masked = this.enabled && this.previewInactive;
+    screenPrivacy.setAppLockPreview(masked).catch(() => {
+      console.warn('无法更新最近任务的隐私保护');
+    });
+    AppStorage.setOrCreate('appLockPreviewMasked', masked);
   }
 
   private uptime(): number {
@@ -144,7 +208,7 @@ class AppLock {
     this.authenticating = true;
     AppStorage.setOrCreate('appLockBusy', true);
     try {
-      const challenge = cryptoFramework.createRandom().generateRandomSync(32).data;
+      const challenge = createAuthChallenge();
       const instance = userAuth.getUserAuthInstance({ challenge, authType, authTrustLevel: TRUST_LEVEL }, { title });
       return await new Promise<boolean>((resolve, reject) => {
         let canceled = false;
@@ -168,6 +232,8 @@ class AppLock {
           reject(new Error(error instanceof Error ? error.message : '系统认证失败'));
         }
       });
+    } catch (error) {
+      throw error instanceof Error ? error : new Error('系统认证失败');
     } finally {
       this.cancelAuthentication = undefined;
       this.authenticating = false;

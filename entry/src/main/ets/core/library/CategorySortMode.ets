@@ -38,13 +38,7 @@ export interface SortTypeOption {
   /** Decimal string of the masked field value, e.g. '12' for UnreadCount. */
   readonly flag: string;
   /**
-   * Whether the library actually carries the field this sort needs. Seven
-   * modes are backed by real data: title/unreadCount live on MangaSummary, and
-   * dateAdded / lastRead / latestUpload / chapterFetchedAt / totalChapters come
-   * from the separate `manga_sort_meta` table (filled from the backup or the
-   * local chapter count, and LAST_UPDATE from this device's own last successful
-   * chapter sync). TRACKER_MEAN and RANDOM still keep repository order instead
-   * of faking a sort (design §14).
+   * Whether the app can apply the mode with the locally available data.
    */
   readonly computable: boolean;
 }
@@ -76,8 +70,8 @@ export const SORT_TYPES: SortTypeOption[] = [
   { key: 'LATEST_CHAPTER', label: '最新章节', flag: '20', computable: true },
   { key: 'CHAPTER_FETCH_DATE', label: '章节获取日期', flag: '24', computable: true },
   { key: 'DATE_ADDED', label: '加入日期', flag: '28', computable: true },
-  { key: 'TRACKER_MEAN', label: '进度记录评分', flag: '32', computable: false },
-  { key: 'RANDOM', label: '随机', flag: '60', computable: false }
+  { key: 'TRACKER_MEAN', label: '进度记录评分', flag: '32', computable: true },
+  { key: 'RANDOM', label: '随机', flag: '60', computable: true }
 ];
 
 /** Ascending first, matching the library default. */
@@ -197,8 +191,7 @@ function compareText(a: string, b: string): number {
  * coalesce(..., 0): we never invent a date, we just put "unknown" at the same
  * place upstream does.
  *
- * Returns `undefined` for ALPHABETICAL (text compare) and for the three modes
- * that remain intentionally uncomputable.
+ * Returns `undefined` for modes with their own comparison.
  */
 function sortValue(item: MangaSummary, mode: CategorySortMode,
   meta: Map<string, MangaSortMeta> | undefined): number | undefined {
@@ -216,27 +209,58 @@ function sortValue(item: MangaSummary, mode: CategorySortMode,
     // it is never supplied by a backup, so a never-synced manga is 0 — exactly
     // what upstream holds on a fresh install.
     case 'LAST_UPDATE': return row?.lastUpdate ?? 0;
-    // TRACKER_MEAN / RANDOM genuinely have no local source.
     default: return undefined;
   }
 }
 
+function trackerMean(item: MangaSummary): number {
+  const scoreLimits = [0, 10, 100, 20, 10, 10, 0, 10, 0, 0, 10, 100];
+  let sum = 0;
+  let count = 0;
+  for (const record of item.backupDetails?.tracking ?? []) {
+    const limit = scoreLimits[record.syncId] ?? 0;
+    if (Number.isFinite(record.score) && record.score > 0 && record.score <= limit) {
+      sum += record.score * 10 / limit;
+      count++;
+    }
+  }
+  return count > 0 ? sum / count : -1;
+}
+
+function randomOrder(id: string, seed: number): number {
+  let hash = seed | 0;
+  for (let index = 0; index < id.length; index++) {
+    hash = Math.imul(hash ^ id.charCodeAt(index), 16777619);
+  }
+  hash = Math.imul(hash ^ (hash >>> 16), 0x7feb352d);
+  hash = Math.imul(hash ^ (hash >>> 15), 0x846ca68b);
+  return (hash ^ (hash >>> 16)) >>> 0;
+}
+
 /**
  * Apply a category's sort mode to a bookshelf list.
- *
- * The three modes without a real data source return an UNCHANGED copy
- * (repository order) — we never fabricate a sort we cannot compute (design §14).
  * `meta` is optional so the pure-logic harness can exercise the module without
  * a database; the app always passes the real map from the repository.
  */
 export function sortManga(items: MangaSummary[], mode: CategorySortMode,
-  meta?: Map<string, MangaSortMeta>): MangaSummary[] {
+  meta?: Map<string, MangaSortMeta>, randomSeed: number = 1): MangaSummary[] {
   const result: MangaSummary[] = items.slice();
   if (!mode.computable) return result;
+  const type = mode.type.key;
+  const special = new Map<string, number>();
+  if (type === 'TRACKER_MEAN' || type === 'RANDOM') {
+    for (const item of items) {
+      special.set(item.id, type === 'TRACKER_MEAN' ? trackerMean(item) : randomOrder(item.id, randomSeed));
+    }
+  }
   const ascending: boolean = mode.direction.key === 'ASCENDING';
   result.sort((a: MangaSummary, b: MangaSummary): number => {
     let primary: number = 0;
-    if (mode.type.key === 'ALPHABETICAL') {
+    if (type === 'RANDOM') {
+      return (special.get(a.id) ?? 0) - (special.get(b.id) ?? 0) || compareText(a.id, b.id);
+    } else if (type === 'TRACKER_MEAN') {
+      primary = (special.get(a.id) ?? -1) - (special.get(b.id) ?? -1);
+    } else if (type === 'ALPHABETICAL') {
       primary = compareText(a.title, b.title);
     } else {
       const av: number | undefined = sortValue(a, mode, meta);
@@ -264,6 +288,8 @@ export function sortModeHint(mode: CategorySortMode): string {
   if (!mode.computable) {
     return `${base}：本机书架数据缺少该排序所需字段，保持仓库顺序（未伪造排序）`;
   }
+  if (mode.type.key === 'TRACKER_MEAN') return `${base}（按已保存评分的十分制平均值排列）`;
+  if (mode.type.key === 'RANDOM') return '随机（再次选择随机可重新排列）';
   const source: string = mode.type.key === 'ALPHABETICAL' ? '标题'
     : mode.type.key === 'UNREAD_COUNT' ? '未读数'
       : mode.type.key === 'TOTAL_CHAPTERS' ? '本机章节数'

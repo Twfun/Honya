@@ -3,6 +3,7 @@ import { sheetCloseIcon } from './components/PageDialogs';
 import { libraryRuntime } from '../core/data/LibraryRuntime';
 import { updatesPreferences } from '../core/data/UpdatesPreferences';
 import { MangaSummary } from '../core/domain/Models';
+import { MANGA_UPDATES_TRACKER_ID } from '../core/library/LibraryRepository';
 import { mangaUpdatesRuntime } from '../core/tracking/MangaUpdatesRuntime';
 
 function formatReadDuration(ms: number): string {
@@ -30,6 +31,7 @@ export struct LibraryStatsPage {
   @StorageProp('appThemePrimary') private themePrimary: string = '#6750A4';
   @StorageProp('appThemeText') private themeText: string = '#1D1B20';
   @StorageProp('appThemeSubtext') private themeSubtext: string = '#49454F';
+  @StorageProp('mangaUpdatesSessionRevision') @Watch('onMangaUpdatesSessionChange') private mangaUpdatesSessionRevision: number = 0;
   @State private loading: boolean = true;
   @State private failed: boolean = false;
   @State private titles: number = 0;
@@ -50,6 +52,10 @@ export struct LibraryStatsPage {
 
   aboutToDisappear(): void { this.request++; }
 
+  private onMangaUpdatesSessionChange(): void {
+    if (this.open) this.load();
+  }
+
   private async load(): Promise<void> {
     const request = ++this.request;
     this.loading = true;
@@ -59,7 +65,7 @@ export struct LibraryStatsPage {
       const repository = libraryRuntime.getRepository();
       const manga = await repository.listManga();
       const readDurationMs = await updatesPreferences.getTotalReadDurationMs().catch(() => 0);
-      const loggedInMU = await mangaUpdatesRuntime.isLoggedIn().catch(() => false);
+      const accountId = await mangaUpdatesRuntime.getAccountId().catch((): string => '');
       if (request !== this.request) return;
       let started = 0;
       let finished = 0;
@@ -83,7 +89,8 @@ export struct LibraryStatsPage {
         read += readCount;
         if (readCount > 0) started++;
         if (title.backupDetails?.status === 2 && rows.length > 0 && readCount === rows.length) finished++;
-        const tracks = title.backupDetails?.tracking ?? [];
+        const tracks = (title.backupDetails?.tracking ?? []).filter((track): boolean =>
+          track.syncId !== MANGA_UPDATES_TRACKER_ID || (accountId.length > 0 && track.localAccountId === accountId));
         if (tracks.length > 0) {
           trackedTitles++;
           for (const track of tracks) {
@@ -105,7 +112,7 @@ export struct LibraryStatsPage {
       this.downloaded = downloaded;
       this.trackedTitles = trackedTitles;
       this.meanScoreLabel = scoreCount > 0 ? (scoreSum / scoreCount).toFixed(1) : '-';
-      this.trackerCount = loggedInMU ? 1 : 0;
+      this.trackerCount = accountId.length > 0 ? 1 : 0;
     } catch (_) {
       if (request === this.request) this.failed = true;
     } finally {
@@ -147,7 +154,7 @@ export struct LibraryStatsPage {
         Text('统计').fontSize(22).fontColor(this.themeText).layoutWeight(1)
           .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
         Button({ type: ButtonType.Circle }) {
-          sheetCloseIcon(this.themeText, this.themeCardBg)
+          sheetCloseIcon(() => this.themeText, () => this.themeCardBg)
         }.width(44).height(44).padding(0).backgroundColor(Color.Transparent).accessibilityText('关闭统计')
           .onClick(() => { this.open = false; })
       }.width('100%').height(64).padding({ left: 16, right: 16 })

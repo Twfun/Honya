@@ -1,6 +1,7 @@
 import { SearchKeyboardAvoidance } from './components/SearchKeyboardAvoidance';
-import { pageMotion } from './components/PageMotion';
+import { pageMotion, SEARCH_RESULT_MOTION, searchResultMotion } from './components/PageMotion';
 import { libraryRuntime } from '../core/data/LibraryRuntime';
+import { setSourceMangaFavorite } from '../core/data/LibraryUpdateRuntime';
 import { sourcePreferences } from '../core/data/SourcePreferences';
 import { readableThemeAccent } from '../core/data/ThemePalette';
 import { MangaSummary } from '../core/domain/Models';
@@ -10,7 +11,8 @@ import { SourceCatalogEntry } from '../core/source/SourceCatalog';
 import { SourceMangaResult } from '../core/source/SourceAdapterContracts';
 import { compareSearchOutcomes, SourceSearchOutcome } from '../core/source/GlobalSearchRuntime';
 import { sourceRuntime } from '../core/source/SourceRuntime';
-import { SourceBrowsePage } from './SourceBrowsePage';
+import { RequestCancellation } from '../core/source/rules/LegadoHttp';
+import { SourceBrowsePage, SourceFavoriteBadge } from './SourceBrowsePage';
 import { SourceMangaPage } from './SourceMangaPage';
 
 import { ManwaCoverImage } from './components/ManwaCoverImage';
@@ -43,6 +45,7 @@ export struct GlobalSearchPage {
   @State private onlyShowHasResults: boolean = false;
   @State private pinnedOnly: boolean = false;
   @State private query: string = '';
+  @State private submittedQuery: string = '';
   private readonly searchKeyboard: SearchKeyboardAvoidance = new SearchKeyboardAvoidance();
   @State private outcomes: SourceSearchOutcome[] = [];
   @State private pendingSources: SourceCatalogEntry[] = [];
@@ -51,14 +54,14 @@ export struct GlobalSearchPage {
   @State private errorMessage: string = '';
   @State @Watch('onDetailsChanged') private sourceOpen: boolean = false;
   @State private favoriteIds: string[] = [];
+  @State private savingFavoriteIds: string[] = [];
   @State @Watch('onDetailsChanged') private detailsOpen: boolean = false;
   @State private detailsSource: SourceCatalogEntry = { sourceId: '', extensionId: '', name: '', lang: '', kind: 'native', version: '', enabled: false, capabilities: [] };
   @State private previewOnly: boolean = false;
   @State private detailsRemoteId: string = '';
   @State private detailsTitle: string = '';
-  private searchRequest: number = 0;
+  private searchCancellation?: RequestCancellation;
   private favoriteReadId: number = 0;
-  private submittedQuery: string = '';
   private searchedPinnedOnly: boolean = false;
   private resultTimer?: number;
   private resultBatch: SourceSearchOutcome[] = [];
@@ -87,10 +90,8 @@ export struct GlobalSearchPage {
   }
 
   aboutToDisappear(): void {
-    this.searchRequest++;
+    this.stopSearch();
     this.favoriteReadId++;
-    this.clearResultBatch();
-    this.loading = false;
     backDispatcher.remove(this.backHandlerKey);
   }
 
@@ -108,10 +109,56 @@ export struct GlobalSearchPage {
     }
   }
 
+  private async toggleFavorite(item: SourceMangaResult): Promise<void> {
+    const id = `${item.sourceId}:${item.remoteId}`;
+    if (this.savingFavoriteIds.includes(id)) return;
+    const favorite = !this.favoriteIds.includes(id);
+    this.savingFavoriteIds = this.savingFavoriteIds.concat([id]);
+    try {
+      await setSourceMangaFavorite(libraryRuntime.getRepository(), item, favorite);
+      if (!this.open) return;
+      this.favoriteReadId++;
+      const otherIds = this.favoriteIds.filter((itemId: string) => itemId !== id);
+      this.favoriteIds = favorite ? otherIds.concat([id]) : otherIds;
+    } catch (_) {
+      if (this.open) {
+        try {
+          this.getUIContext().getPromptAction().showToast({ message: favorite ? '加入书架失败' : '移出书架失败' });
+        } catch (_) {}
+      }
+    } finally {
+      this.savingFavoriteIds = this.savingFavoriteIds.filter((itemId: string) => itemId !== id);
+    }
+  }
+
   private clearResultBatch(): void {
     if (this.resultTimer !== undefined) clearTimeout(this.resultTimer);
     this.resultTimer = undefined;
     this.resultBatch = [];
+  }
+
+  private stopSearch(): void {
+    const cancellation = this.searchCancellation;
+    this.searchCancellation = undefined;
+    this.clearResultBatch();
+    cancellation?.cancel();
+  }
+
+  private changeQuery(value: string): void {
+    this.query = value;
+    if (value.trim() || !this.searched) return;
+    this.stopSearch();
+    this.submittedQuery = '';
+    this.searchedPinnedOnly = false;
+    this.outcomes = [];
+    this.pendingSources = [];
+    this.errorMessage = '';
+    this.loading = false;
+    this.searched = false;
+  }
+
+  private canSubmit(keyword: string = this.query.trim()): boolean {
+    return keyword.length > 0 && (!this.loading || keyword !== this.submittedQuery);
   }
 
   private setSearchScope(pinnedOnly: boolean): void {
@@ -123,11 +170,12 @@ export struct GlobalSearchPage {
   }
 
   private async run(keyword: string = this.query.trim(), expand: boolean = false): Promise<void> {
-    if (keyword.length === 0 || (this.loading && !expand)) return;
+    if (!this.open || keyword.length === 0 || (!expand && !this.canSubmit(keyword))) return;
     if (!expand) this.getUIContext().getFocusController().clearFocus();
-    const request: number = ++this.searchRequest;
-    const cached = expand ? this.outcomes : [];
-    this.clearResultBatch();
+    const cached = expand ? this.outcomes.concat(this.resultBatch) : [];
+    this.stopSearch();
+    const cancellation = new RequestCancellation();
+    this.searchCancellation = cancellation;
     this.submittedQuery = keyword;
     this.searchedPinnedOnly = !this.migrationOriginId && this.pinnedOnly;
     this.loading = true;
@@ -136,7 +184,7 @@ export struct GlobalSearchPage {
     this.pendingSources = [];
     this.errorMessage = '';
     const pinned: string[] = this.pinnedSources.slice();
-    const current = (): boolean => this.searchRequest === request && this.open;
+    const current = (): boolean => this.searchCancellation === cancellation && this.open;
     const compare = (a: SourceSearchOutcome, b: SourceSearchOutcome): number => compareSearchOutcomes(a, b, pinned);
     try {
       let sourceIds: string[] | undefined = this.searchedPinnedOnly ? pinned : undefined;
@@ -158,18 +206,24 @@ export struct GlobalSearchPage {
           this.clearResultBatch();
           this.pendingSources = this.pendingSources.filter((entry: SourceCatalogEntry): boolean =>
             !completed.has(entry.sourceId));
-          this.outcomes = this.outcomes.concat(batch).sort(compare);
+          this.getUIContext().animateTo(SEARCH_RESULT_MOTION, () => {
+            this.outcomes = this.outcomes.concat(batch).sort(compare);
+          });
         }, 48);
       }, sourceIds, pinned, (entries: SourceCatalogEntry[]): void => {
         if (current()) this.pendingSources = entries;
-      });
+      }, cancellation);
       if (!current()) return;
-      this.outcomes = cached.concat(items.map((item: SourceSearchOutcome): SourceSearchOutcome =>
-        this.withoutMigrationOrigin(item))).sort(compare);
+      this.pendingSources = [];
+      this.getUIContext().animateTo(SEARCH_RESULT_MOTION, () => {
+        this.outcomes = cached.concat(items.map((item: SourceSearchOutcome): SourceSearchOutcome =>
+          this.withoutMigrationOrigin(item))).sort(compare);
+      });
     } catch (error) {
       if (current()) this.errorMessage = error instanceof Error ? error.message : String(error);
     } finally {
       if (current()) {
+        this.searchCancellation = undefined;
         this.clearResultBatch();
         this.pendingSources = [];
         this.loading = false;
@@ -281,17 +335,17 @@ export struct GlobalSearchPage {
                 .onAppear(() => {
                   if (this.open && !this.initialQuery.trim() && !this.migrationOriginId) focusControl.requestFocus('globalSearchInput');
                 })
-                .onChange((value: string) => { this.query = value; })
+                .onChange((value: string) => this.changeQuery(value))
                 .enterKeyType(EnterKeyType.Search)
-                .onSubmit(() => { this.run(); })
+                .onSubmit((_key: EnterKeyType, event: SubmitEvent) => { this.changeQuery(event.text); this.run(); })
               Button('搜索', { type: ButtonType.Capsule })
                 .height(44)
                 .fontSize(14).fontWeight(FontWeight.Medium)
                 .fontColor(this.themeOnPrimary).backgroundColor(this.themePrimary)
                 .margin({ left: 8 })
                 .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
-                .enabled(!this.loading)
-                .opacity(this.loading ? 0.65 : 1)
+                .enabled(this.canSubmit())
+                .opacity(this.canSubmit() ? 1 : 0.65)
                 .onClick(() => { this.run(); })
             }
             .width('100%')
@@ -373,7 +427,7 @@ export struct GlobalSearchPage {
                         Row({ space: 8 }) {
                           ForEach(outcome.items, (item: SourceMangaResult) => {
                             Column({ space: 4 }) {
-                              Stack({ alignContent: Alignment.TopStart }) {
+                              Stack({ alignContent: this.migrationOriginId ? Alignment.TopStart : Alignment.TopEnd }) {
                                 Column() {
                                   if (isManwaCoverUri(item.coverUri)) {
                                     ManwaCoverImage({ uri: item.coverUri ?? '', coverWidth: 96, coverHeight: 144, radius: 6, fallback: '封面' })
@@ -385,8 +439,13 @@ export struct GlobalSearchPage {
                                       .width(96).height(144).borderRadius(6).backgroundColor(this.themeDivider)
                                       .justifyContent(FlexAlign.Center).accessibilityLevel('no')
                                   }
-                                }.opacity(this.favoriteIds.includes(`${outcome.entry.sourceId}:${item.remoteId}`) ? 0.34 : 1)
-                                if (this.favoriteIds.includes(`${outcome.entry.sourceId}:${item.remoteId}`)) {
+                                }.opacity(this.favoriteIds.includes(`${item.sourceId}:${item.remoteId}`) ? 0.34 : 1)
+                                if (!this.migrationOriginId) {
+                                  SourceFavoriteBadge({ title: item.title,
+                                    favorite: this.favoriteIds.includes(`${item.sourceId}:${item.remoteId}`),
+                                    saving: this.savingFavoriteIds.includes(`${item.sourceId}:${item.remoteId}`),
+                                    onToggle: () => { this.toggleFavorite(item); } })
+                                } else if (this.favoriteIds.includes(`${item.sourceId}:${item.remoteId}`)) {
                                   Image($r('app.media.stats_collections_bookmark')).width(24).height(24)
                                     .padding(4).margin(4).borderRadius(6).backgroundColor(this.themeHighlight)
                                     .fillColor(this.themeText).accessibilityText('已加入书架')
@@ -408,7 +467,7 @@ export struct GlobalSearchPage {
                   .backgroundColor(this.themeCardBg)
                   .borderRadius(12)
                   .alignItems(HorizontalAlign.Start)
-                }
+                }.transition(outcome.items.length > 0 ? searchResultMotion() : TransitionEffect.IDENTITY)
               }, (outcome: SourceSearchOutcome) => outcome.entry.sourceId)
               if (this.loading && !this.onlyShowHasResults) {
                 ForEach(this.pinnedOnly ? this.pendingSources.filter((entry: SourceCatalogEntry): boolean =>

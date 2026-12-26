@@ -1,24 +1,10 @@
-import { LegadoComicSource } from '../extension/LegadoRuleContracts';
+import { LegadoComicSource, readAllowedHosts } from '../extension/LegadoRuleContracts';
 import { generateMihonSourceId } from './MihonSourceIdentity';
 import { parseHttpUrl } from './rules/LegadoHttp';
-import { KazumiComicRule, KazumiExploreCategory, RemoteRuleMeta } from './RuleRepositoryModels';
+import { KazumiComicRule, KazumiExploreCategory, RemoteRuleMeta, RuleFormatRequirements } from './RuleRepositoryModels';
 
 const SCRIPT_PATTERN: RegExp = /@js:|<js>|@jsLib:/i;
 const RULE_ID_PATTERN: RegExp = /^[a-zA-Z0-9._-]{1,80}$/;
-const ALLOWED_HOST_PATTERN: RegExp = /^(?:\*\.)?[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
-const MAX_ALLOWED_HOSTS: number = 12;
-
-function validateAllowedHost(rawHost: string): string {
-  const host: string = rawHost.trim().toLowerCase();
-  if (!ALLOWED_HOST_PATTERN.test(host) || host === 'localhost' || host.endsWith('.local')) {
-    throw new Error(`图源规则 allowedHosts 包含无效域名：${rawHost}`);
-  }
-  const withoutWildcard: string = host.startsWith('*.') ? host.substring(2) : host;
-  if (/^\d+(?:\.\d+){3}$/.test(withoutWildcard)) {
-    throw new Error(`图源规则 allowedHosts 不支持 IP 地址：${rawHost}`);
-  }
-  return host;
-}
 
 function assertSafeRuleText(value: string, field: string): void {
   if (SCRIPT_PATTERN.test(value)) {
@@ -99,6 +85,42 @@ function readOptionalString(obj: Record<string, Object | undefined>, key: string
   return trimmed;
 }
 
+export function ruleFormatIssue(origin: string, contentFormat?: string, imageFormat?: string): string | undefined {
+  if (imageFormat !== undefined) return `不支持的 imageFormat：${imageFormat}`;
+  const supportedContent = (contentFormat === 'comicfury-public' && origin === 'https://comicfury.com') ||
+    (contentFormat === 'kuaikan-public-ssr' && origin === 'https://www.kuaikanmanhua.com') ||
+    (contentFormat === 'mangadex-at-home' && origin === 'https://mangadex.org') ||
+    (contentFormat === 'dbm-cn-public' && origin === 'https://www.dragonball-multiverse.com') ||
+    (contentFormat === 'terra-historicus-public' && origin === 'https://comic.hypergryph.com') ||
+    (contentFormat === 'lemoon-public' && origin === 'https://api-srv.lemoon.io') ||
+    (contentFormat === 'namicomi-public' && origin === 'https://namicomi.com') ||
+    (contentFormat === 'globalcomix-public' && origin === 'https://api.globalcomix.com') ||
+    (contentFormat === 'taddy-public' && origin === 'https://taddy.org') ||
+    (contentFormat === 'mangadot-public' && origin === 'https://mangadot.net') ||
+    (contentFormat === 'komiic-public' && origin === 'https://komiic.com') ||
+    (contentFormat === 'historyofhyrule-public' && origin === 'https://historyofhyrule.com') ||
+    (contentFormat === 'mangaball-public' && origin === 'https://mangaball.com') ||
+    (contentFormat === 'xcomic-public' && origin === 'https://xcomic.me');
+  if (contentFormat !== undefined && !supportedContent) return `不支持的 contentFormat：${contentFormat}`;
+  return undefined;
+}
+
+export class UnsupportedRuleFormatError extends Error {
+  readonly origin: string;
+  readonly formats: RuleFormatRequirements;
+
+  constructor(message: string, origin: string, formats: RuleFormatRequirements) {
+    super(message);
+    this.origin = origin;
+    this.formats = formats;
+  }
+}
+
+export function assertRuleFormatSupported(origin: string, contentFormat?: string, imageFormat?: string): void {
+  const issue = ruleFormatIssue(origin, contentFormat, imageFormat);
+  if (issue !== undefined) throw new UnsupportedRuleFormatError(issue, origin, { contentFormat, imageFormat });
+}
+
 export function validateKazumiComicRule(raw: Object): KazumiComicRule {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     throw new Error('单源规则必须是 JSON 对象');
@@ -152,52 +174,23 @@ export function validateKazumiComicRule(raw: Object): KazumiComicRule {
     if (items.length > 0) exploreCategories = items;
   }
 
-  let allowedHosts: string[] | undefined = undefined;
-  const rawAllowedHosts = obj['allowedHosts'];
-  if (rawAllowedHosts !== undefined) {
-    if (!Array.isArray(rawAllowedHosts)) {
-      throw new Error('图源规则 allowedHosts 必须是字符串数组');
-    }
-    const cleanHosts: string[] = [];
-    for (const entry of rawAllowedHosts as Object[]) {
-      if (typeof entry !== 'string' || !entry.trim()) continue;
-      cleanHosts.push(validateAllowedHost(entry));
-      if (cleanHosts.length > MAX_ALLOWED_HOSTS) {
-        throw new Error(`图源规则 allowedHosts 最多支持 ${MAX_ALLOWED_HOSTS} 个域名`);
-      }
-    }
-    if (cleanHosts.length > 0) allowedHosts = cleanHosts;
-  }
+  const allowedHosts = readAllowedHosts(obj['allowedHosts']);
 
   const imageFormat = readOptionalString(obj, 'imageFormat');
-  if (imageFormat !== undefined && imageFormat !== 'manwa-public') {
-    throw new Error(`不支持的 imageFormat：${imageFormat}`);
-  }
   const contentFormat = readOptionalString(obj, 'contentFormat');
-  if (contentFormat !== undefined && contentFormat !== 'mangatoon-public' && contentFormat !== 'zaimanhua-public' && contentFormat !== 'iqiyi-public' && contentFormat !== 'cubari-public-link' && contentFormat !== 'junmeitu-public' && contentFormat !== 'pandachaika-public' && contentFormat !== 'doujiva-public' && contentFormat !== 'naisho-public' && contentFormat !== 'toonlook-public' && contentFormat !== 'ahri-gallery-public' && contentFormat !== 'doudoudoujin-public' && contentFormat !== 'roku-public' && contentFormat !== 'hentainame-public' && contentFormat !== 'historyofhyrule-public' &&
-    contentFormat !== 'kusowanka-public' && contentFormat !== 'twicomi-authors' && contentFormat !== 'dm5-public' && contentFormat !== 'kanman-public' &&
-    contentFormat !== 'goda-public' && contentFormat !== 'mh160-public' && contentFormat !== 'manben-public' && contentFormat !== 'manhuawu-public' && contentFormat !== 'sin92-public' && contentFormat !== 'sin90-public' && contentFormat !== 'mangabz-public' && contentFormat !== 'favcomic-public' && contentFormat !== 'rumanhua-clone-public' && contentFormat !== 'boylove-public' && contentFormat !== 'roumanwu-public' && contentFormat !== 'hanman18-public' && contentFormat !== 'jcomic-public' && contentFormat !== 'mangaball-public' && contentFormat !== 'relamanhua-public' && contentFormat !== 'comicfury-public' && contentFormat !== 'dbm-cn-public' && contentFormat !== 'toptoon-public' && contentFormat !== 'hanabi-public' && contentFormat !== 'comicabc-public' &&
-    contentFormat !== 'terra-historicus-public' && contentFormat !== 'utifa-public' && contentFormat !== 'mangadot-public' &&
-    contentFormat !== 'hentaienvy-public' && contentFormat !== 'hentaizap-public' && contentFormat !== 'globalcomix-public' &&
-    contentFormat !== 'comick-public' && contentFormat !== 'ccc-public' &&
-    contentFormat !== 'hipmh-v2' && contentFormat !== 'mangadex-at-home' &&
-    contentFormat !== 'namicomi-public' && contentFormat !== 'kuaikan-public-ssr' &&
-    contentFormat !== 'komiic-public' && contentFormat !== 'tongli-guest' && contentFormat !== 'xcomic-public' &&
-    contentFormat !== 'cmanhua-public' && contentFormat !== '3hentai-full' && contentFormat !== 'hentairox-public' &&
-    contentFormat !== 'nhentai-website-full' && contentFormat !== 'tencent-public-data' &&
-    contentFormat !== 'copymanga-public' && contentFormat !== 'hcomic-public' &&
-    contentFormat !== 'taddy-public' && contentFormat !== 'hentaifox-public' &&
-    contentFormat !== 'nhentai-to-full' && contentFormat !== 'nhentai-xxx-public' && contentFormat !== 'wnacg-public' && contentFormat !== 'lemoon-public') {
-    throw new Error(`不支持的 contentFormat：${contentFormat}`);
+  assertRuleFormatSupported(baseURL, contentFormat, imageFormat);
+  if (contentFormat === 'namicomi-public' && !/^zh-(?:Hans|Hant)$/i.test(lang)) {
+    throw new Error('NamiComi 图源语言必须为简体中文或繁体中文');
+  }
+  if (contentFormat === 'mangadot-public' && !/^zh(?:-Hant)?$/i.test(lang)) {
+    throw new Error('MangaDot 图源语言必须为中文或繁体中文');
+  }
+  if (contentFormat === 'xcomic-public' && !/^(?:all|zh|zh-Hant)$/i.test(lang)) {
+    throw new Error('XCOMIC 图源语言必须为全语言、中文或繁体中文');
   }
   const tocUrl = readOptionalString(obj, 'tocUrl');
   const contentUrl = readOptionalString(obj, 'contentUrl');
-  const pageList = contentFormat === 'hipmh-v2'
-    ? (readOptionalString(obj, 'pageList') ?? '$.data.images')
-    : contentFormat === 'mangadex-at-home' ? '$.chapter.data[*]'
-    : contentFormat === 'namicomi-public' ? '$.data.source[*].filename'
-    : contentFormat === 'kuaikan-public-ssr' ? '$.comic_images[*].url'
-    : readRequiredString(obj, 'pageList');
+  const pageList = readRequiredString(obj, 'pageList');
   const searchRequired: boolean = !exploreCategories?.length ||
     ['searchURL', 'searchList', 'searchName', 'searchResult'].some((key: string): boolean => obj[key] !== undefined);
 
@@ -228,6 +221,7 @@ export function validateKazumiComicRule(raw: Object): KazumiComicRule {
     detailCover: readOptionalString(obj, 'detailCover'),
     detailAuthor: readOptionalString(obj, 'detailAuthor'),
     detailIntro: readOptionalString(obj, 'detailIntro'),
+    detailAliases: readOptionalString(obj, 'detailAliases'),
     detailStatus: readOptionalString(obj, 'detailStatus'),
     detailTags: readOptionalString(obj, 'detailTags'),
     tocUrl,
@@ -276,6 +270,7 @@ export function compileKazumiComicToLegado(rule: KazumiComicRule): LegadoComicSo
   if (rule.detailCover) ruleBookInfo['coverUrl'] = normalizeKazumiRuleExpr(rule.detailCover);
   if (rule.detailAuthor) ruleBookInfo['author'] = normalizeKazumiRuleExpr(rule.detailAuthor);
   if (rule.detailIntro) ruleBookInfo['intro'] = normalizeKazumiRuleExpr(rule.detailIntro);
+  if (rule.detailAliases) ruleBookInfo['aliases'] = normalizeKazumiRuleExpr(rule.detailAliases);
   if (rule.detailStatus) ruleBookInfo['state'] = normalizeKazumiRuleExpr(rule.detailStatus);
   if (rule.detailTags) ruleBookInfo['kind'] = normalizeKazumiRuleExpr(rule.detailTags);
   if (rule.tocUrl) ruleBookInfo['tocUrl'] = normalizeKazumiRuleExpr(rule.tocUrl);
@@ -325,6 +320,17 @@ export function deriveRepoSourceId(meta: RemoteRuleMeta): string {
     return generateMihonSourceId(`repo-rule:${meta.id}`, meta.lang || 'all', 1);
   }
   return generateMihonSourceId(meta.baseUrl, 'legado', 1);
+}
+
+export function kazumiSiteKey(ruleId: string, lang: string, baseUrl: string): string {
+  return JSON.stringify([ruleId, lang.trim().toLowerCase(), parseHttpUrl(baseUrl).origin]);
+}
+
+export function deriveKazumiSiteSourceId(site: string, reserved: Set<string>): string {
+  let variant = 1;
+  let candidate = generateMihonSourceId('repo-rule-site', site, variant);
+  while (reserved.has(candidate)) candidate = generateMihonSourceId('repo-rule-site', site, ++variant);
+  return candidate;
 }
 
 export function compareRuleVersion(

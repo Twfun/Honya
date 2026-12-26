@@ -2,11 +2,36 @@ import { common } from '@kit.AbilityKit';
 import { image } from '@kit.ImageKit';
 import picker from '@ohos.file.picker';
 import util from '@ohos.util';
+import { libraryRuntime } from '../data/LibraryRuntime';
 import { readDocumentBytes, sha256Hex } from '../platform/DocumentFile';
-import { safeFileMkdir, safeFileRename, safeFileStat, safeFileUnlink, safeFileWrite } from '../platform/PlatformIo';
+import { safeFileList, safeFileMkdir, safeFileRename, safeFileStat, safeFileUnlink, safeFileWrite } from '../platform/PlatformIo';
 
 const MAX_COVER_BYTES: number = 12 * 1024 * 1024;
 const MAX_COVER_PIXELS: number = 25 * 1024 * 1024;
+const MANAGED_COVER_FILE = /^[a-f0-9]{64}\.img(?:\.[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}\.tmp)?$/;
+let coverRecovery: Promise<void> | undefined;
+
+export function recoverUnreferencedMangaCovers(filesDir: string): Promise<void> {
+  if (!coverRecovery) {
+    coverRecovery = cleanUnreferencedMangaCovers(`${filesDir}/mihon-covers`).catch(() => {
+      console.warn('自定义封面清理未完成，将在下次启动时重试');
+    });
+  }
+  return coverRecovery;
+}
+
+async function cleanUnreferencedMangaCovers(directory: string): Promise<void> {
+  await libraryRuntime.waitUntilReady();
+  const database = libraryRuntime.getDatabase();
+  if (!database) return;
+  const names = (await safeFileList(directory)).filter((name: string): boolean => MANAGED_COVER_FILE.test(name));
+  if (names.length === 0) return;
+  const references = await database.listManagedFileReferences(directory);
+  for (const name of names) {
+    const path = `${directory}/${name}`;
+    if (!references.has(path)) await safeFileUnlink(path);
+  }
+}
 
 export async function pickMangaCover(context: common.UIAbilityContext): Promise<string | undefined> {
   const selection = await new picker.DocumentViewPicker(context).select({
@@ -18,6 +43,8 @@ export async function pickMangaCover(context: common.UIAbilityContext): Promise<
 }
 
 export async function storeMangaCover(context: common.UIAbilityContext, uri: string): Promise<string> {
+  await recoverUnreferencedMangaCovers(context.filesDir);
+  if (!libraryRuntime.getDatabase()) throw new Error('封面数据库暂不可用，请重启应用后重试');
   const bytes = await readDocumentBytes(uri, MAX_COVER_BYTES);
   const source = image.createImageSource(bytes);
   try {
@@ -41,7 +68,7 @@ export async function storeMangaCover(context: common.UIAbilityContext, uri: str
   if (stored?.size !== bytes.byteLength) {
     const staged = `${path}.${util.generateRandomUUID()}.tmp`;
     try {
-      await safeFileWrite(staged, bytes);
+      await safeFileWrite(staged, bytes, true);
       await safeFileRename(staged, path);
     } finally {
       await safeFileUnlink(staged);

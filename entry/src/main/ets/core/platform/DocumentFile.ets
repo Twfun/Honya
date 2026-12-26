@@ -1,5 +1,5 @@
 import fs from '@ohos.file.fs';
-import cryptoFramework from '@ohos.security.cryptoFramework';
+export { sha256Hex } from './PlatformCrypto';
 
 export async function readDocumentBytes(uri: string, maxBytes: number, regularOnly: boolean = false): Promise<ArrayBuffer> {
   let file: fs.File | undefined;
@@ -29,28 +29,4 @@ export async function readDocumentBytes(uri: string, maxBytes: number, regularOn
     }
   }
   return buffer;
-}
-
-/**
- * SHA-256 requires SystemCapability.Security.CryptoFramework. Both declared
- * target device profiles (default.json for phone, tablet.json) list that
- * capability and its MessageDigest sub-capability. The SDK's dual @syscap
- * JSDoc carries a "[since 9 - 11]" suffix the ArkTS checker cannot match,
- * so it emits 3 multi-device syscap warnings here that do NOT apply on the
- * declared devices; see docs/HarmonyOS-API26-Migration-Design.md §98. We do
- * not suppress them with canIUse/@SuppressWarnings: those either cannot match
- * the suffixed name or would fabricate a capability check that returns false
- * on real devices. Every crypto call is inside try/catch instead: if a device
- * truly lacks the capability the SDK throws and we surface a clear error,
- * never a fabricated hash.
- */
-export async function sha256Hex(bytes: Uint8Array): Promise<string> {
-  try {
-    const digest = cryptoFramework.createMd('SHA256');
-    await digest.update({ data: bytes });
-    const value = await digest.digest();
-    return Array.from(value.data, (byte: number): string => byte.toString(16).padStart(2, '0')).join('');
-  } catch (error) {
-    throw new Error(`无法计算文件 SHA-256：${error instanceof Error ? error.message : String(error)}`);
-  }
 }

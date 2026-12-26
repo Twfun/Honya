@@ -1,8 +1,8 @@
 import { SourceChapter, SourceMangaPage, SourceMangaResult } from '../SourceAdapterContracts';
-import { HtmlDocument, HtmlNode, querySelectorAll } from './HtmlDocument';
+import { HtmlDocument, querySelectorAll } from './HtmlDocument';
 
 export const LEMOON_ORIGIN: string = 'https://api-srv.lemoon.io';
-const LATEST: string = 'https://lemoon.io/collections/1685422489-new-releases';
+export const LEMOON_LATEST: string = 'https://lemoon.io/collections/1685422489-new-releases';
 const MEDIA: string = 'https://cdn.lemoon.io/episode-content/';
 const EPISODE_PAGE_SIZE: number = 30;
 const CONTENT_PAGE_SIZE: number = 60;
@@ -47,10 +47,14 @@ interface LemoonContents extends LemoonPagination {
   items?: LemoonContent[];
 }
 
+export function lemoonComicId(remoteId: string): string {
+  return /^(?:https:\/\/api-srv\.lemoon\.io)?\/api\/comic\/([0-9]{1,24})$/.exec(remoteId)?.[1] ?? '';
+}
+
 function comicId(remoteId: string): string {
-  const match: RegExpExecArray | null = /^(?:https:\/\/api-srv\.lemoon\.io)?\/api\/comic\/([0-9]{1,24})$/.exec(remoteId);
-  if (!match) throw new Error('Lemoon 官方作品地址无效');
-  return match[1];
+  const id = lemoonComicId(remoteId);
+  if (!id) throw new Error('Lemoon 官方作品地址无效');
+  return id;
 }
 
 function checkPage(pagination: LemoonPagination, page: number, pageSize: number, size: number, limit: number): number {
@@ -145,17 +149,21 @@ export async function readLemoonPages(remoteId: string, chapterId: string,
 }
 
 export function readLemoonLatest(document: HtmlDocument, address: string, sourceId: string): SourceMangaPage {
-  if (address !== LATEST) throw new Error('Lemoon 官方新作来源无效');
+  if (address !== LEMOON_LATEST) throw new Error('Lemoon 官方新作来源无效');
   const items: SourceMangaResult[] = [];
+  const seen = new Set<string>();
   for (const card of document.selectAll('section[aria-labelledby=collection-heading] a[href^="/series/"]')) {
-    const id: string = /^\/series\/([0-9]{1,24})-[^/?#]+$/.exec(card.attr('href') ?? '')?.[1] ?? '';
+    const path = card.attr('href') ?? '';
+    const id: string = /^\/series\/([0-9]{1,24})-[^/?#]+$/.exec(path)?.[1] ?? '';
     const title: string = querySelectorAll(card, 'h2')[0]?.textContent().trim() ?? '';
-    if (!id || !title) continue;
+    if (!id || !title || seen.has(id)) continue;
+    seen.add(id);
     const coverUri: string | undefined = /^https:\/\/cdn\.lemoon\.io\/comic-cover\/[A-Za-z0-9_.-]+/.exec(
       querySelectorAll(card, 'img')[0]?.attr('src') ?? '')?.[0];
     const remoteId: string = '/api/comic/' + id;
-    items.push({ sourceId, remoteId, title, coverUri, detailUrl: LEMOON_ORIGIN + remoteId });
+    items.push({ sourceId, remoteId, title, coverUri, detailUrl: 'https://lemoon.io' + path });
   }
+  if (items.length === 0) throw new Error('Lemoon 官方新作目录未返回作品');
   return { items, hasNextPage: false };
 }
 

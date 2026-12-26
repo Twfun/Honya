@@ -1,18 +1,25 @@
 import { bundleManager, Context } from '@kit.AbilityKit';
 import preferences from '@ohos.data.preferences';
+import { PreferenceStore } from '../platform/PreferenceStore';
 import { DEFAULT_USER_AGENT, getSourceUserAgent, normalizeSourceUserAgent, setSourceUserAgent,
   setSourceHttpLogging, SourceHttpLoggingOptions, getSourceDohProvider, setSourceDohProvider,
-  SOURCE_DOH_PROVIDERS, SourceDohProvider } from '../source/rules/LegadoHttp';
+  RequestCancellation, SOURCE_DOH_PROVIDERS, SourceDohProvider } from '../source/rules/LegadoHttp';
 
 const USER_AGENT_KEY: string = 'default_user_agent';
 const DOH_PROVIDER_KEY: string = 'doh_provider';
 const VERBOSE_LOGGING_KEY: string = 'verbose_logging';
 const REDACT_HEADERS_KEY: string = 'redact_sensitive_headers';
 const MIGRATION_SORT_KEY: string = 'migration_sort';
+const MANGADEX_REPORTING_KEY: string = 'mangadex_cdn_reporting_v1';
+export const MANGADEX_REPORTING_NOTICE: string = '同意后可在 Honya 内浏览和搜索 MangaDex。搜索关键词会发送给 MangaDex。在线阅读、预加载或下载时，Honya 会从 MangaDex 及其 CDN 节点请求页图，并按 MangaDex 要求向其发送 CDN 图片地址、加载结果、传输字节数、耗时和缓存命中状态，用于维护页图服务。不同意可继续使用其他图源和本地阅读。您可在「更多 → 关于」撤回同意。';
 
 class SourcePreferences {
   private context?: Context;
+  private debugBuild: boolean = false;
   private networkLogging: SourceHttpLoggingOptions = { verbose: false, redact: true };
+  private mangaDexReporting?: boolean;
+  private mangaDexConsentCancellation: RequestCancellation = new RequestCancellation();
+  private mangaDexReportingWrite: Promise<void> = Promise.resolve();
 
   configure(context: Context): void {
     this.context = context;
@@ -21,6 +28,9 @@ class SourcePreferences {
     setSourceDohProvider(-1);
     try {
       const store = preferences.getPreferencesSync(context, { name: 'sources' });
+      if (this.mangaDexReporting === undefined) {
+        this.mangaDexReporting = store.getSync(MANGADEX_REPORTING_KEY, false) === true;
+      }
       const doh = store.getSync(DOH_PROVIDER_KEY, -1);
       if (typeof doh === 'number') setSourceDohProvider(doh);
       const userAgent = store.getSync(USER_AGENT_KEY, DEFAULT_USER_AGENT);
@@ -28,27 +38,51 @@ class SourcePreferences {
     } catch (_) {}
   }
 
+  allowsMangaDexReporting(): boolean { return this.mangaDexReporting === true; }
+
+  getMangaDexConsentCancellation(): RequestCancellation { return this.mangaDexConsentCancellation; }
+
+  setMangaDexReporting(allowed: boolean): Promise<void> {
+    if (!allowed || this.mangaDexReporting === undefined) this.mangaDexReporting = false;
+    if (!allowed) {
+      this.mangaDexConsentCancellation.cancel();
+      this.mangaDexConsentCancellation = new RequestCancellation();
+    }
+    const write = this.mangaDexReportingWrite.then(async (): Promise<void> => {
+      const store = await this.store();
+      await store.put(MANGADEX_REPORTING_KEY, allowed);
+      await store.flush();
+      if (this.mangaDexReportingWrite === pending) this.mangaDexReporting = allowed;
+    });
+    const pending = write.catch((): void => {});
+    this.mangaDexReportingWrite = pending;
+    return write;
+  }
+
   private configureNetworkLogging(context: Context): void {
-    let defaultVerbose = false;
+    this.debugBuild = false;
     try {
-      defaultVerbose = bundleManager.getBundleInfoForSelfSync(
+      this.debugBuild = bundleManager.getBundleInfoForSelfSync(
         bundleManager.BundleFlag.GET_BUNDLE_INFO_WITH_APPLICATION).appInfo.debug;
     } catch (_) {}
     try {
       const store = preferences.getPreferencesSync(context, { name: 'sources' });
       this.networkLogging = {
-        verbose: store.getSync(VERBOSE_LOGGING_KEY, defaultVerbose) === true,
-        redact: store.getSync(REDACT_HEADERS_KEY, true) !== false
+        verbose: store.getSync(VERBOSE_LOGGING_KEY, this.debugBuild) === true,
+        redact: !this.debugBuild || store.getSync(REDACT_HEADERS_KEY, true) !== false
       };
     } catch (_) {
-      this.networkLogging = { verbose: defaultVerbose, redact: true };
+      this.networkLogging = { verbose: this.debugBuild, redact: true };
     }
     setSourceHttpLogging(this.networkLogging);
   }
 
   getNetworkLogging(): SourceHttpLoggingOptions { return this.networkLogging; }
 
+  canShowSensitiveHeaders(): boolean { return this.debugBuild; }
+
   async saveNetworkLogging(isVerbose: boolean, enabled: boolean): Promise<void> {
+    if (!isVerbose && !this.debugBuild) return;
     const store = await this.store();
     await store.put(isVerbose ? VERBOSE_LOGGING_KEY : REDACT_HEADERS_KEY, enabled);
     await store.flush();
@@ -57,9 +91,9 @@ class SourcePreferences {
       : { verbose: this.networkLogging.verbose, redact: enabled };
   }
 
-  private async store(): Promise<preferences.Preferences> {
+  private async store(): Promise<PreferenceStore> {
     if (!this.context) throw new Error('书源设置尚未初始化');
-    return preferences.getPreferences(this.context, { name: 'sources' });
+    return PreferenceStore.open(this.context, 'sources');
   }
 
   getDefaultUserAgent(): string {
@@ -134,16 +168,6 @@ class SourcePreferences {
     await store.flush();
   }
 
-  async prefersManwaBackupImageRoute(): Promise<boolean> {
-    return await (await this.store()).get('manwaPreferBackupImageRoute', false) === true;
-  }
-
-  async saveManwaBackupImageRoute(enabled: boolean): Promise<void> {
-    const store = await this.store();
-    await store.put('manwaPreferBackupImageRoute', enabled);
-    await store.flush();
-  }
-
   async isExtensionIncognito(extensionId: string): Promise<boolean> {
     return await (await this.store()).get(`extensionIncognito:${extensionId}`, false) === true;
   }
@@ -159,13 +183,13 @@ class SourcePreferences {
     if (typeof raw !== 'string') return ['safe', 'mixed'];
     if (raw.trim().length === 0) return [];
     return raw.split(',').map((item: string): string => item.trim()).filter((item: string): boolean =>
-      item === 'safe' || item === 'mixed' || item === 'nsfw'
+      item === 'safe' || item === 'mixed'
     );
   }
 
   async saveAllowedContentWarnings(values: string[]): Promise<void> {
     const clean = values.filter((item: string): boolean =>
-      item === 'safe' || item === 'mixed' || item === 'nsfw'
+      item === 'safe' || item === 'mixed'
     );
     const store = await this.store();
     await store.put('browse_allowed_content_warnings', clean.join(','));

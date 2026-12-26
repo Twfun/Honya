@@ -1,40 +1,67 @@
 import { ConfigurationConstant, Context } from '@kit.AbilityKit';
 import { ColorMetrics, ThemeControl } from '@kit.ArkUI';
+import { systemDateTime } from '@kit.BasicServicesKit';
 import Window from '@ohos.window';
-import preferences from '@ohos.data.preferences';
+import { PreferenceStore } from '../platform/PreferenceStore';
 import i18n from '@ohos.i18n';
 import {
   AppThemeMode, AppThemePreset, TabletUiMode, ThemeTokens,
   isAppThemeMode, isAppThemePreset, isLightThemeColor, isTabletUiMode, resolveThemeTokens
 } from './ThemePalette';
 
-export enum AppTimeFormat {
-  FollowLanguage,
-  FollowSystem,
-  Hours24,
-  Hours12
+function resolveAppLocale(): string {
+  try {
+    return i18n.System.getAppPreferredLanguage() || i18n.System.getSystemLocaleInstance().toString() || 'zh-CN';
+  } catch (_) {
+    return 'zh-CN';
+  }
 }
 
-const TIME_FORMAT_KEY: string = 'app_time_format';
-
-export async function readAppTimeFormat(context: Context): Promise<AppTimeFormat> {
-  const store = await preferences.getPreferences(context, { name: 'appearance' });
-  const value = await store.get(TIME_FORMAT_KEY, AppTimeFormat.FollowLanguage);
-  return value === AppTimeFormat.FollowSystem || value === AppTimeFormat.Hours24 || value === AppTimeFormat.Hours12
-    ? value : AppTimeFormat.FollowLanguage;
+export interface SystemTimeDisplay {
+  readonly use24Hours: boolean;
+  readonly locale: string;
+  readonly timeZone: string;
+  readonly today: number;
 }
 
-export async function saveAppTimeFormat(context: Context, format: AppTimeFormat): Promise<void> {
-  const store = await preferences.getPreferences(context, { name: 'appearance' });
-  await store.put(TIME_FORMAT_KEY, format);
-  await store.flush();
+export function localCalendarDay(date: Date): number {
+  return Date.UTC(date.getFullYear(), date.getMonth(), date.getDate());
 }
 
-export function appTimeFormatter(format: AppTimeFormat): Intl.DateTimeFormat {
-  const locale = i18n.System.getAppPreferredLanguage() || i18n.System.getSystemLocale();
-  if (format === AppTimeFormat.FollowLanguage) return new Intl.DateTimeFormat(locale, { timeStyle: 'short' });
-  const use24Hours = format === AppTimeFormat.FollowSystem ? i18n.System.is24HourClock() : format === AppTimeFormat.Hours24;
-  return new Intl.DateTimeFormat(locale, { hour: 'numeric', minute: '2-digit', hourCycle: use24Hours ? 'h23' : 'h12' });
+export const DEFAULT_SYSTEM_TIME_DISPLAY: SystemTimeDisplay = {
+  use24Hours: true, locale: 'zh-CN', timeZone: '', today: localCalendarDay(new Date())
+};
+
+export function publishSystemTimeFormat(force: boolean = false): void {
+  const previous = AppStorage.get<SystemTimeDisplay>('systemTimeDisplay');
+  let use24Hours = previous?.use24Hours ?? DEFAULT_SYSTEM_TIME_DISPLAY.use24Hours;
+  let timeZone = previous?.timeZone ?? '';
+  try {
+    use24Hours = i18n.System.is24HourClock();
+  } catch (_) {}
+  try {
+    timeZone = systemDateTime.getTimezoneSync();
+  } catch (_) {}
+  const locale = resolveAppLocale();
+  const today = localCalendarDay(new Date());
+  if (force || !previous || previous.use24Hours !== use24Hours || previous.locale !== locale ||
+    previous.timeZone !== timeZone || previous.today !== today) {
+    AppStorage.setOrCreate<SystemTimeDisplay>('systemTimeDisplay', { use24Hours, locale, timeZone, today });
+  }
+}
+
+export function appTimeFormatter(display: SystemTimeDisplay, includeDate: boolean = false): Intl.DateTimeFormat {
+  const options: Intl.DateTimeFormatOptions = {
+    hour: display.use24Hours ? '2-digit' : 'numeric', minute: '2-digit',
+    hourCycle: display.use24Hours ? 'h23' : 'h12', timeZone: display.timeZone || undefined
+  };
+  if (includeDate) {
+    options.year = 'numeric';
+    options.month = 'numeric';
+    options.day = 'numeric';
+    options.second = '2-digit';
+  }
+  return new Intl.DateTimeFormat(display.locale, options);
 }
 
 export const APP_DATE_FORMATS: string[] = ['', 'MM/dd/yy', 'dd/MM/yy', 'yyyy-MM-dd', 'dd MMM yyyy', 'MMM dd, yyyy'];
@@ -50,29 +77,29 @@ export class AppDatePreferences {
 }
 
 export async function readAppDatePreferences(context: Context): Promise<AppDatePreferences> {
-  const store = await preferences.getPreferences(context, { name: 'appearance' });
+  const store = await PreferenceStore.open(context, 'appearance');
   const format = await store.get('app_date_format', '');
   const relative = await store.get('relative_time_v2', true);
   return new AppDatePreferences(typeof format === 'string' && APP_DATE_FORMATS.includes(format) ? format : '', relative === true);
 }
 
 export async function saveAppDatePreferences(context: Context, value: AppDatePreferences): Promise<void> {
-  const store = await preferences.getPreferences(context, { name: 'appearance' });
+  const store = await PreferenceStore.open(context, 'appearance');
   await store.put('app_date_format', value.format);
   await store.put('relative_time_v2', value.relative);
   await store.flush();
 }
 
-export function formatAppDate(date: Date, format: string): string {
+export function formatAppDate(date: Date, format: string, display: SystemTimeDisplay): string {
   const year = String(date.getFullYear());
   const month = String(date.getMonth() + 1).padStart(2, '0');
   const day = String(date.getDate()).padStart(2, '0');
   if (format === 'yyyy-MM-dd') return `${year}-${month}-${day}`;
   if (format === 'MM/dd/yy') return `${month}/${day}/${year.slice(-2)}`;
   if (format === 'dd/MM/yy') return `${day}/${month}/${year.slice(-2)}`;
-  const locale = i18n.System.getAppPreferredLanguage() || i18n.System.getSystemLocale();
-  if (!format) return new Intl.DateTimeFormat(locale).format(date);
-  const shortMonth = new Intl.DateTimeFormat(locale, { month: 'short' }).format(date);
+  const timeZone = display.timeZone || undefined;
+  if (!format) return new Intl.DateTimeFormat(display.locale, { timeZone }).format(date);
+  const shortMonth = new Intl.DateTimeFormat(display.locale, { month: 'short', timeZone }).format(date);
   return format === 'dd MMM yyyy' ? `${day} ${shortMonth} ${year}` : `${shortMonth} ${day}, ${year}`;
 }
 
@@ -109,10 +136,12 @@ export function resolveWindowBreakpoint(widthVp: number): WindowBreakpoint {
 }
 
 export function publishWindowMetrics(widthVp: number, heightVp: number): void {
-  const safeWidth: number = widthVp > 0 ? Math.round(widthVp) : 360;
-  const safeHeight: number = heightVp > 0 ? Math.round(heightVp) : 800;
-  AppStorage.setOrCreate('windowWidthVp', safeWidth);
-  AppStorage.setOrCreate('windowHeightVp', safeHeight);
+  const safeWidth: number = Number.isFinite(widthVp) && widthVp > 0 ? widthVp : 360;
+  const safeHeight: number = Number.isFinite(heightVp) && heightVp > 0 ? heightVp : 800;
+  const previous = AppStorage.get<Window.SizeInVP>('windowSizeVp');
+  if (previous?.width !== safeWidth || previous?.height !== safeHeight) {
+    AppStorage.setOrCreate<Window.SizeInVP>('windowSizeVp', { width: safeWidth, height: safeHeight });
+  }
   AppStorage.setOrCreate('windowBp', resolveWindowBreakpoint(safeWidth));
 }
 
@@ -218,6 +247,8 @@ export function publishThemeTokens(theme: AppAppearanceTheme, systemDark: boolea
   AppStorage.setOrCreate('appThemeNavBg', tokens.navBg);
   AppStorage.setOrCreate('appThemeText', tokens.textPrimary);
   AppStorage.setOrCreate('appThemeSubtext', tokens.textSecondary);
+  AppStorage.setOrCreate('appThemeError', tokens.errorText);
+  AppStorage.setOrCreate('appThemeSuccess', tokens.successText);
   AppStorage.setOrCreate('appThemeDivider', tokens.divider);
   AppStorage.setOrCreate('appThemeBorder', tokens.border);
   AppStorage.setOrCreate('appThemeHighlight', tokens.highlightBg);
@@ -250,7 +281,7 @@ export function applySystemColorMode(context: Context, mode: AppThemeMode): void
 }
 
 export async function readAppAppearanceTheme(context: Context): Promise<AppAppearanceTheme> {
-  const store = await preferences.getPreferences(context, { name: 'appearance' });
+  const store = await PreferenceStore.open(context, 'appearance');
   const rawMode = String(await store.get(THEME_MODE_KEY, DEFAULT_APPEARANCE_THEME.themeMode));
   const rawPreset = String(await store.get(THEME_PRESET_KEY, DEFAULT_APPEARANCE_THEME.appTheme));
   const rawAmoled = await store.get(THEME_AMOLED_KEY, DEFAULT_APPEARANCE_THEME.themeDarkAmoled);
@@ -270,7 +301,7 @@ export async function saveAppAppearanceTheme(
   next: AppAppearanceTheme,
   systemDark?: boolean
 ): Promise<void> {
-  const store = await preferences.getPreferences(context, { name: 'appearance' });
+  const store = await PreferenceStore.open(context, 'appearance');
   await store.put(THEME_MODE_KEY, next.themeMode);
   await store.put(THEME_PRESET_KEY, next.appTheme);
   await store.put(THEME_AMOLED_KEY, next.themeDarkAmoled);

@@ -6,8 +6,8 @@
  * mihon-main/app/src/main/java/eu/kanade/tachiyomi/data/backup/models/*.kt).
  * kotlinx.serialization.protobuf is constructed WITHOUT encodeDefaults, so a
  * field equal to its Kotlin default is OMITTED. The decoder in BackupCodec.ets
- * applies those same defaults; this encoder must skip them too or a round-trip
- * would grow meaningless bytes.
+ * applies those same defaults. Honya writes a known source order of zero
+ * explicitly so a round-trip can distinguish it from an unavailable ordinal.
  *
  * The gzip wrapper uses DEFLATE *stored* (uncompressed) blocks — valid per RFC
  * 1951, handled by BackupCodec.inflateRaw, and accepted by standard zlib. This
@@ -16,21 +16,30 @@
  */
 
 import {
+  CHAPTER_RESUME_SCROLL_FIELD, CHAPTER_RESUME_TIME_FIELD,
   BackupCategory, BackupChapter, BackupExtensionStore, BackupHistory,
-  BackupManga, BackupSource, BackupTracking, MihonBackup
+  BackupManga, BackupSource, BackupTracking, MihonBackup, EXPLICIT_CHAPTER_SOURCE_ORDER_FIELD, HISTORY_CHAPTERS_ONLY_FIELD,
+  MAX_BACKUP_FILE_BYTES, crc32
 } from './BackupCodec';
+
+export { crc32 } from './BackupCodec';
 
 const WIRE_VARINT: number = 0;
 const WIRE_FIXED32: number = 5;
 const WIRE_LENGTH: number = 2;
+const MAX_STORED_BLOCK_BYTES: number = 65535;
 
 // ---------------------------------------------------------------------------
 // Byte sink
 // ---------------------------------------------------------------------------
 
 class ByteSink {
-  private buffer: Uint8Array = new Uint8Array(1024);
+  private buffer: Uint8Array;
   private length: number = 0;
+
+  constructor(capacity: number = 64) {
+    this.buffer = new Uint8Array(capacity);
+  }
 
   private ensure(extra: number): void {
     const needed: number = this.length + extra;
@@ -38,7 +47,7 @@ class ByteSink {
     let capacity: number = this.buffer.length * 2;
     while (capacity < needed) capacity *= 2;
     const next: Uint8Array = new Uint8Array(capacity);
-    for (let i: number = 0; i < this.length; i++) next[i] = this.buffer[i];
+    next.set(this.buffer.subarray(0, this.length));
     this.buffer = next;
   }
 
@@ -49,13 +58,13 @@ class ByteSink {
 
   writeBytes(src: Uint8Array, start: number, count: number): void {
     this.ensure(count);
-    for (let i: number = 0; i < count; i++) this.buffer[this.length++] = src[start + i];
+    const segment = start === 0 && count === src.length ? src : src.subarray(start, start + count);
+    this.buffer.set(segment, this.length);
+    this.length += count;
   }
 
   toUint8Array(): Uint8Array {
-    const out: Uint8Array = new Uint8Array(this.length);
-    for (let i: number = 0; i < this.length; i++) out[i] = this.buffer[i];
-    return out;
+    return this.length === this.buffer.length ? this.buffer : this.buffer.slice(0, this.length);
   }
 }
 
@@ -113,8 +122,17 @@ function decimalToLe(text: string): number[] {
  * Bits above 63 are zero: -1 encodes as ff*9 + 01, not ff*10.
  */
 export function decimalToVarint(text: string): number[] {
-  const le: number[] = decimalToLe(text);
   const out: number[] = [];
+  let value = Number(text);
+  if (Number.isSafeInteger(value) && value >= 0 && String(value) === text) {
+    while (value >= 128) {
+      out.push((value % 128) | 0x80);
+      value = Math.floor(value / 128);
+    }
+    out.push(value);
+    return out;
+  }
+  const le: number[] = decimalToLe(text);
   let pos: number = 0;
   while (true) {
     let byte: number = 0;
@@ -239,8 +257,11 @@ class ProtoWriter {
   }
 
   writeFloat(field: number, value: number): void {
+    if (!Number.isFinite(value)) return;
+    const rounded = Math.fround(value);
+    if (!Number.isFinite(rounded)) return;
     this.tag(field, WIRE_FIXED32);
-    const bits: number = float32Bits(value);
+    const bits: number = float32Bits(rounded);
     this.sink.writeByte(bits & 0xff);
     this.sink.writeByte((bits >>> 8) & 0xff);
     this.sink.writeByte((bits >>> 16) & 0xff);
@@ -255,6 +276,10 @@ class ProtoWriter {
   writeLengthDelimited(field: number, payload: Uint8Array): void {
     this.tag(field, WIRE_LENGTH);
     this.writeSmallVarint(payload.length);
+    this.sink.writeBytes(payload, 0, payload.length);
+  }
+
+  append(payload: Uint8Array): void {
     this.sink.writeBytes(payload, 0, payload.length);
   }
 
@@ -292,11 +317,13 @@ function encodeChapter(chapter: BackupChapter): Uint8Array {
   writeLongDefault(w, 6, chapter.lastPageRead, '0');
   writeLongDefault(w, 7, chapter.dateFetch, '0');
   writeLongDefault(w, 8, chapter.dateUpload, '0');
-  if (chapter.chapterNumber !== 0) w.writeFloat(9, chapter.chapterNumber);
-  writeLongDefault(w, 10, chapter.sourceOrder, '0');
+  if (chapter.chapterNumber !== undefined) w.writeFloat(9, chapter.chapterNumber);
+  if (chapter.sourceOrder !== undefined) w.writeLong(10, chapter.sourceOrder);
   writeLongDefault(w, 11, chapter.lastModifiedAt, '0');
   writeLongDefault(w, 12, chapter.version, '0');
   if (chapter.memo !== undefined && chapter.memo.length > 0) w.writeLengthDelimited(13, chapter.memo);
+  if (chapter.resumeUpdatedAt !== undefined) w.writeLong(CHAPTER_RESUME_TIME_FIELD, chapter.resumeUpdatedAt);
+  if (chapter.resumeScrollRatio !== undefined) w.writeFloat(CHAPTER_RESUME_SCROLL_FIELD, chapter.resumeScrollRatio);
   return w.toUint8Array();
 }
 
@@ -326,7 +353,27 @@ function encodeTracking(tracking: BackupTracking): Uint8Array {
   return w.toUint8Array();
 }
 
-function encodeManga(manga: BackupManga): Uint8Array {
+function writeChapters(w: ProtoWriter, chapters: BackupChapter[]): void {
+  for (const chapter of chapters) w.writeLengthDelimited(16, encodeChapter(chapter));
+}
+
+function writeHistory(w: ProtoWriter, history: BackupHistory[]): void {
+  for (const entry of history) w.writeLengthDelimited(104, encodeHistory(entry));
+}
+
+export function encodeChapterFields(chapters: BackupChapter[]): Uint8Array {
+  const w = new ProtoWriter();
+  writeChapters(w, chapters);
+  return w.toUint8Array();
+}
+
+export function encodeHistoryFields(history: BackupHistory[]): Uint8Array {
+  const w = new ProtoWriter();
+  writeHistory(w, history);
+  return w.toUint8Array();
+}
+
+function encodeManga(manga: BackupManga, chapterFields?: ArrayBuffer[], historyFields?: ArrayBuffer[]): Uint8Array {
   const w: ProtoWriter = new ProtoWriter();
   w.writeLong(1, manga.source);                       // required
   w.writeString(2, manga.url);                        // required
@@ -339,8 +386,10 @@ function encodeManga(manga: BackupManga): Uint8Array {
   if (manga.thumbnailUrl !== undefined) w.writeString(9, manga.thumbnailUrl);
   writeLongDefault(w, 13, manga.dateAdded, '0');
   writeIntDefault(w, 14, manga.viewer, 0);
-  for (let i: number = 0; i < manga.chapters.length; i++) {
-    w.writeLengthDelimited(16, encodeChapter(manga.chapters[i]));
+  if (chapterFields) {
+    for (const bytes of chapterFields) w.append(new Uint8Array(bytes));
+  } else {
+    writeChapters(w, manga.chapters);
   }
   // Field 17 (List<Long> categories) is PACKED in kotlinx protobuf.
   if (manga.categories.length > 0) {
@@ -357,8 +406,10 @@ function encodeManga(manga: BackupManga): Uint8Array {
   writeBoolDefault(w, 100, manga.favorite, true);     // Kotlin default is true
   writeIntDefault(w, 101, manga.chapterFlags, 0);
   if (manga.viewerFlags !== undefined) w.writeInt(103, manga.viewerFlags);
-  for (let i: number = 0; i < manga.history.length; i++) {
-    w.writeLengthDelimited(104, encodeHistory(manga.history[i]));
+  if (historyFields) {
+    for (const bytes of historyFields) w.append(new Uint8Array(bytes));
+  } else {
+    writeHistory(w, manga.history);
   }
   writeIntDefault(w, 105, manga.updateStrategy, 0);
   writeLongDefault(w, 106, manga.lastModifiedAt, '0');
@@ -370,6 +421,12 @@ function encodeManga(manga: BackupManga): Uint8Array {
   writeStringDefault(w, 110, manga.notes, '');
   writeBoolDefault(w, 111, manga.initialized, false);
   if (manga.memo !== undefined && manga.memo.length > 0) w.writeLengthDelimited(112, manga.memo);
+  return w.toUint8Array();
+}
+
+export function encodeMangaWithFields(manga: BackupManga, chapters: ArrayBuffer[], history: ArrayBuffer[]): Uint8Array {
+  const w = new ProtoWriter();
+  w.writeLengthDelimited(1, encodeManga(manga, chapters, history));
   return w.toUint8Array();
 }
 
@@ -424,6 +481,8 @@ export function encodeBackupProtobuf(backup: MihonBackup): Uint8Array {
   for (let i: number = 0; i < backup.extensionStores.length; i++) {
     w.writeLengthDelimited(106, encodeExtensionStore(backup.extensionStores[i]));
   }
+  if (backup.explicitChapterSourceOrder) w.writeBool(EXPLICIT_CHAPTER_SOURCE_ORDER_FIELD, true);
+  if (backup.historyChaptersOnly) w.writeBool(HISTORY_CHAPTERS_ONLY_FIELD, true);
   return w.toUint8Array();
 }
 
@@ -431,26 +490,9 @@ export function encodeBackupProtobuf(backup: MihonBackup): Uint8Array {
 // gzip wrapper (RFC 1952 + stored DEFLATE blocks)
 // ---------------------------------------------------------------------------
 
-/** Standard CRC-32 (IEEE 802.3), returned as an unsigned 32-bit number. */
-export function crc32(bytes: Uint8Array): number {
-  const table: number[] = [];
-  for (let i: number = 0; i < 256; i++) {
-    let c: number = i;
-    for (let k: number = 0; k < 8; k++) {
-      c = (c & 1) !== 0 ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
-    }
-    table.push(c >>> 0);
-  }
-  let crc: number = 0xffffffff;
-  for (let i: number = 0; i < bytes.length; i++) {
-    crc = (table[(crc ^ bytes[i]) & 0xff] ^ (crc >>> 8)) >>> 0;
-  }
-  return (crc ^ 0xffffffff) >>> 0;
-}
-
 /** Wrap bytes in a single gzip member using stored (uncompressed) DEFLATE blocks. */
 export function gzipBytes(data: Uint8Array): Uint8Array {
-  const out: ByteSink = new ByteSink();
+  const out: ByteSink = new ByteSink(data.length + gzipFramingBytes(data.length));
   // Header: magic, CM=8, FLG=0 (no optional fields), MTIME=0, XFL=0, OS=0xff.
   out.writeByte(0x1f); out.writeByte(0x8b); out.writeByte(8); out.writeByte(0);
   out.writeByte(0); out.writeByte(0); out.writeByte(0); out.writeByte(0);
@@ -462,7 +504,7 @@ export function gzipBytes(data: Uint8Array): Uint8Array {
     let pos: number = 0;
     while (pos < data.length) {
       const remaining: number = data.length - pos;
-      const chunk: number = remaining > 65535 ? 65535 : remaining;
+      const chunk: number = Math.min(remaining, MAX_STORED_BLOCK_BYTES);
       const finalBlock: number = (pos + chunk >= data.length) ? 1 : 0;
       out.writeByte(finalBlock);  // BFINAL in bit 0, BTYPE=00 in bits 1..2
       out.writeByte(chunk & 0xff);
@@ -486,8 +528,19 @@ export function gzipBytes(data: Uint8Array): Uint8Array {
   return out.toUint8Array();
 }
 
+function gzipFramingBytes(length: number): number {
+  return 18 + 5 * Math.max(1, Math.ceil(length / MAX_STORED_BLOCK_BYTES));
+}
+
+export function wrapBackupProtobuf(protobuf: Uint8Array, useGzip: boolean): Uint8Array {
+  const framingBytes: number = useGzip ? gzipFramingBytes(protobuf.length) : 0;
+  if (protobuf.length + framingBytes > MAX_BACKUP_FILE_BYTES) {
+    throw new Error(`备份超过可恢复的文件大小（${MAX_BACKUP_FILE_BYTES / (1024 * 1024)} MB）`);
+  }
+  return useGzip ? gzipBytes(protobuf) : protobuf;
+}
+
 /** Encode a backup to .tachibk bytes. `useGzip` defaults to true (Mihon's format). */
 export function encodeBackup(backup: MihonBackup, useGzip: boolean = true): Uint8Array {
-  const protobuf: Uint8Array = encodeBackupProtobuf(backup);
-  return useGzip ? gzipBytes(protobuf) : protobuf;
+  return wrapBackupProtobuf(encodeBackupProtobuf(backup), useGzip);
 }

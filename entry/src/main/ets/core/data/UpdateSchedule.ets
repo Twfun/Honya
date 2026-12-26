@@ -76,9 +76,10 @@ export function decideForegroundCheck(
 }
 
 /** Human-readable description of the schedule for the settings page. */
-export function scheduleDescription(state: UpdateScheduleState, now: number): string {
+export function scheduleDescription(state: UpdateScheduleState, now: number, formatter?: Intl.DateTimeFormat): string {
   if (!state.enabled) return '自动检查未开启；仍可在「更新」页手动检查。';
   const last: number = normalizeLastCheckAt(state.lastCheckAt, now);
-  const lastText: string = last === 0 ? '尚未成功检查过' : `上次成功检查 ${new Date(last).toLocaleString()}`;
+  const lastText: string = last === 0 ? '尚未成功检查过' :
+    `上次成功检查 ${formatter?.format(last) ?? new Date(last).toLocaleString()}`;
   return `已开启：应用回到前台时，若距上次成功检查已满 ${updateIntervalLabel(state.intervalMs)}，则检查一次。${lastText}。仅在应用处于前台时触发，不是后台定时任务，也不会在关闭应用后运行。`;
 }

@@ -1,3 +1,6 @@
+import { readAllowedHosts } from '../extension/LegadoRuleContracts';
+import { ruleFormatIssue } from './KazumiRuleCompiler';
+import { generateMihonSourceId } from './MihonSourceIdentity';
 import { SourceCatalogEntry } from './SourceCatalog';
 import { StoredLegadoSource } from './LegadoRuleStore';
 import { parseHttpUrl } from './rules/LegadoHttp';
@@ -6,6 +9,13 @@ export interface LegadoExportResult {
   readonly json: string;
   readonly exported: number;
   readonly skipped: number;
+}
+
+export interface ExportedKazumiRule {
+  readonly id: string;
+  readonly version: string;
+  readonly versionCode: number;
+  readonly legacy: boolean;
 }
 
 interface RuleFields {
@@ -19,10 +29,11 @@ const RULE_FIELDS: RuleFields[] = [
   { name: 'ruleSearch', fields: LIST_FIELDS },
   { name: 'ruleExplore', fields: LIST_FIELDS },
   { name: 'ruleBookInfo', fields: ['name', 'bookName', 'title', 'author', 'authorName', 'coverUrl', 'cover', 'imgUrl',
-    'intro', 'desc', 'description', 'content', 'info', 'kind', 'category', 'tag', 'state', 'status', 'updateStatus', 'tocUrl'] },
+    'intro', 'desc', 'description', 'content', 'info', 'aliases', 'altTitles', 'alias', 'otherNames',
+    'kind', 'category', 'tags', 'tag', 'state', 'status', 'updateStatus', 'tocUrl'] },
   { name: 'ruleToc', fields: ['chapterList', 'list', 'chapters', 'chapterName', 'name', 'title', 'chapterUrl', 'url',
     'bookUrl', 'linkUrl', 'updateTime', 'time', 'date', 'nextTocUrl'] },
-  { name: 'ruleContent', fields: ['content', 'imageList', 'imgList', 'images', 'nextContentUrl'] }
+  { name: 'ruleContent', fields: ['contentUrl', 'content', 'imageList', 'imgList', 'images', 'nextContentUrl'] }
 ];
 
 const AUTH_FIELD = /header|cookie|login|authorization|credential|password|api[_-]?key|(?:access|refresh)[_-]?token|^auth$|^token$|^jslib$/i;
@@ -41,7 +52,18 @@ export function serializeLegadoSources(records: StoredLegadoSource[], catalog: S
       const parsed: Object | null = JSON.parse(record.rulesJson) as Object | null;
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
       const source: Record<string, Object> | undefined = anonymousSource(parsed as Record<string, Object>, entry);
-      if (source) sources.push(source);
+      if (!source) continue;
+      if (record.schemaType === 'kazumi-comic-v1' && record.remoteRuleId) {
+        source['bookSourceGroup'] = entry.lang;
+        const identity: ExportedKazumiRule = {
+          id: record.remoteRuleId,
+          version: record.version ?? entry.version,
+          versionCode: record.versionCode ?? 0,
+          legacy: record.sourceId === generateMihonSourceId(`repo-rule:${record.remoteRuleId}`, entry.lang, 1)
+        };
+        source['honyaKazumi'] = identity;
+      }
+      sources.push(source);
     } catch (_) {
       continue;
     }
@@ -65,13 +87,19 @@ function anonymousRule(value: string): boolean {
 }
 
 function anonymousSource(source: Record<string, Object>, entry: SourceCatalogEntry): Record<string, Object> | undefined {
-  if (hasAuthFields(source)) return undefined;
+  if (hasAuthFields(source) || source['contentFormat'] === 'comicfury-public' ||
+    source['contentFormat'] === 'kuaikan-public-ssr') return undefined;
   const address: Object | undefined = source['bookSourceUrl'];
   if (typeof address !== 'string') return undefined;
   const base: string = (address as string).trim();
   if (!/^https?:\/\/[^/?#]/i.test(base) || /[?#\\\x00-\x20\x7f]/.test(base) || !anonymousRule(base)) return undefined;
-  parseHttpUrl(base);
+  const origin = parseHttpUrl(base).origin;
   const exported: Record<string, Object> = {};
+  const format = source['contentFormat'];
+  if (format !== undefined && format !== null) {
+    if (typeof format !== 'string' || ruleFormatIssue(origin, format) !== undefined) return undefined;
+    exported['contentFormat'] = format;
+  }
   exported['bookSourceName'] = entry.name;
   exported['bookSourceUrl'] = base;
   exported['enabled'] = entry.enabled;
@@ -83,6 +111,8 @@ function anonymousSource(source: Record<string, Object>, entry: SourceCatalogEnt
   }
   const type: Object | undefined = source['bookSourceType'];
   if (typeof type === 'number') exported['bookSourceType'] = type;
+  const allowedHosts = readAllowedHosts(source['allowedHosts'] ?? undefined);
+  if (allowedHosts) exported['allowedHosts'] = allowedHosts;
   for (const container of RULE_FIELDS) {
     const value: Object | undefined = source[container.name];
     if (value === null || value === undefined) continue;

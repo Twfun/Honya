@@ -1,4 +1,4 @@
-import type { MangaBackupDetails } from '../domain/Models';
+import type { BookDownloadBatch, MangaBackupDetails } from '../domain/Models';
 import type { BackupTracking } from '../backup/BackupCodec';
 import { ChapterSummary, LibraryCategory, MangaReaderSettings, MangaSortMeta, MangaSummary, PageDescriptor, DownloadState, DownloadTask, ReadingHistoryItem, ReaderProgress, ReaderSettings, RestoreEntry, RestoreSession, SourceMapping, UpdateItem, UpdateScheduleState } from '../domain/Models';
 
@@ -14,6 +14,7 @@ export interface ShelfFilters {
   readonly completed: ShelfFilter;
   readonly customInterval?: ShelfFilter;
   readonly mangaUpdates?: ShelfFilter;
+  readonly mangaUpdatesAccountId?: string;
 }
 
 function matchesShelfFilter(filter: ShelfFilter, match: boolean): boolean {
@@ -46,6 +47,17 @@ export interface DownloadArchiveCommit {
   readonly retired: string[];
 }
 
+export interface RemoteChapterMetadata {
+  readonly id: string;
+  readonly mangaId: string;
+  readonly name: string;
+  readonly chapterNumber: number;
+  readonly dateFetch?: string;
+  readonly dateUpload?: string;
+  readonly sourceOrder: number;
+  readonly scanlator?: string;
+}
+
 export interface LibraryRepository {
   /** `categoryId` is optional so all existing callers keep working unchanged. */
   /**
@@ -55,8 +67,10 @@ export interface LibraryRepository {
    */
   listManga(query?: string, categoryId?: string, favoriteOnly?: boolean, downloadedOnly?: boolean,
     filters?: ShelfFilters): Promise<MangaSummary[]>;
-  saveManga(manga: MangaSummary): Promise<void>;
-  updateMangaRemoteDisplay(mangaId: string, sourceId: string, title?: string, coverUri?: string): Promise<void>;
+  getManga(mangaId: string): Promise<MangaSummary | undefined>;
+  saveManga(manga: MangaSummary, mode?: 'insertIfMissing'): Promise<void>;
+  updateMangaRemoteDisplay(mangaId: string, sourceId: string, title?: string, coverUri?: string,
+    metadata?: MangaBackupDetails): Promise<void>;
   setMangaFavorite(mangaId: string, favorite: boolean): Promise<void>;
   setMangaCustomCover(mangaId: string, uri?: string): Promise<void>;
   getTracking(mangaId: string, trackerId: number): Promise<BackupTracking | undefined>;
@@ -70,6 +84,9 @@ export interface LibraryRepository {
    * data" and `sortManga` treats them as upstream's coalesce(...,0).
    */
   saveMangaSortMeta(mangaId: string, meta: MangaSortMeta): Promise<void>;
+  getStoredMangaSortMeta(mangaId: string): Promise<MangaSortMeta | undefined>;
+  getMangaReleaseMeta(mangaId: string): Promise<MangaSortMeta | undefined>;
+  saveMangaReleaseMeta(mangaId: string, fetchInterval: number, nextUpdateAt: number, lastUpdate?: number): Promise<void>;
   /**
    * Sort metadata keyed by manga id, LIVE-overlaid: the stored backup dates are
    * combined with the current chapter count and the newest local read time, so
@@ -78,6 +95,8 @@ export interface LibraryRepository {
    */
   listMangaSortMeta(): Promise<Map<string, MangaSortMeta>>;
   removeManga(mangaId: string): Promise<void>;
+  countClearableManga(): Promise<number>;
+  clearCachedManga(): Promise<number>;
   removeLocalComic(mangaId: string, directory: string): Promise<string[] | undefined>;
   findLocalComicByFingerprint(fingerprint: string): Promise<string | undefined>;
   saveLocalComicFingerprint(fingerprint: string, mangaId: string): Promise<void>;
@@ -102,33 +121,40 @@ export interface LibraryRepository {
   /** Replace the whole exclusion set for one manga, atomically. */
   saveExcludedScanlators(mangaId: string, scanlators: string[]): Promise<void>;
   mergeExcludedScanlators(mangaId: string, scanlators: string[]): Promise<void>;
-  listUpdates(hideExcludedScanlators?: boolean, recentAfter?: number): Promise<UpdateItem[]>;
+  listUpdates(hideExcludedScanlators?: boolean, recentAfter?: number, fetchedAfter?: number): Promise<UpdateItem[]>;
   saveChapter(chapter: ChapterSummary): Promise<void>;
-  markChapterRead(chapterId: string, read: boolean, includeDuplicates?: boolean): Promise<void>;
+  saveRemoteChapter(chapter: RemoteChapterMetadata): Promise<void>;
+  saveRemoteChapters(mangaId: string, chapters: RemoteChapterMetadata[]): Promise<string[]>;
+  markChapterRead(chapterId: string, read: boolean, includeDuplicates?: boolean, canWrite?: () => boolean): Promise<void>;
   markChapterBookmarked(chapterId: string, bookmark: boolean): Promise<void>;
   markChapterDownloaded(chapterId: string, downloaded: boolean): Promise<void>;
   listPages(chapterId: string): Promise<PageDescriptor[]>;
   savePage(chapterId: string, page: PageDescriptor): Promise<void>;
   commitDownloadedPage(taskId: string, chapterId: string, page: PageDescriptor, localUri: string,
-    completedPages: number): Promise<'saved' | 'stopped' | 'changed'>;
+    completedPages: number, retiredFiles?: string[]): Promise<'saved' | 'stopped' | 'changed'>;
   finishDownload(taskId: string, chapterId: string, auditedPages: PageDescriptor[], completedPages: number,
     totalPages: number, allLocal: boolean, archive?: DownloadArchiveCommit): Promise<'saved' | 'stopped' | 'changed'>;
   reconcileCompletedDownloads(chapterId: string, localPages: number, totalPages: number, auditedPages?: PageDescriptor[]): Promise<void>;
   saveChapterPagesIfMissing(chapterId: string, pages: PageDescriptor[]): Promise<PageDescriptor[]>;
+  assertChapterPageRule?(chapterId: string, revision: string): Promise<void>;
+  assertSourceRule?(sourceId: string, revision: string): Promise<void>;
   clearChapterPages(chapterId: string): Promise<void>;
   getProgress(mangaId: string): Promise<ReaderProgress | undefined>;
-  saveProgress(progress: ReaderProgress): Promise<void>;
+  saveProgress(progress: ReaderProgress, canWrite?: () => boolean): Promise<void>;
   /**
    * @param readAt optional real read timestamp (ms). Omitted = now. Backup
    * restore passes the backup's `history.lastRead` so the local history (and
    * therefore the LAST_READ sort) reflects the original date, not import time.
    */
-  recordHistory(mangaId: string, chapterId: string, pageIndex: number, readAt?: number): Promise<void>;
+  recordHistory(mangaId: string, chapterId: string, pageIndex: number, readAt?: number,
+    canWrite?: () => boolean): Promise<void>;
   /**
    * Every history row, newest first. Used by backup export, which needs each
    * chapter's own timestamp — not the per-manga summary the history screen shows.
    */
   getChapterHistoryPosition(mangaId: string, chapterId: string): Promise<ChapterHistoryPosition | undefined>;
+  getChapterBackupPage(mangaId: string, chapterId: string): Promise<number>;
+  saveChapterBackupPageIfMissing(mangaId: string, chapterId: string, pageIndex: number): Promise<void>;
   listHistory(limit?: number): Promise<ReadingHistoryItem[]>;
   /**
    * One row per manga: the most recently read chapter, newest first. This mirrors
@@ -163,7 +189,10 @@ export interface LibraryRepository {
   saveReleasePeriodRestriction(enabled: boolean): Promise<void>;
   saveUpdateScheduleSettings(enabled: boolean, intervalMs: number): Promise<void>;
   saveUpdateCheckResult(lastCheckAt: number | undefined, lastResult: string): Promise<void>;
+  getDownloadTask(id: string): Promise<DownloadTask | undefined>;
   listDownloadTasks(): Promise<DownloadTask[]>;
+  listBookDownloadBatches(): Promise<BookDownloadBatch[]>;
+  saveBookDownloadBatch(mangaId: string, chapterIds: string[]): Promise<void>;
   reorderDownloads(ids: string[]): Promise<void>;
   saveDownloadTask(task: DownloadTask): Promise<void>;
   updateDownloadTask(id: string, state: DownloadState, completedPages?: number, error?: string, totalPages?: number, expectedStates?: DownloadState[]): Promise<void>;
@@ -179,7 +208,9 @@ export interface LibraryRepository {
   saveCategoryOrder(ids: string[]): Promise<void>;
   removeCategory(categoryId: string): Promise<void>;
   listMangaCategoryIds(mangaId: string): Promise<string[]>;
+  listMangaCategories(): Promise<Map<string, string[]>>;
   setMangaCategories(mangaId: string, categoryIds: string[]): Promise<void>;
+  setMangaCategoryMembership(mangaId: string, categoryId: string, selected: boolean): Promise<void>;
   addMangaToCategory(mangaIds: string[], categoryId: string): Promise<void>;
   /** Count of manga in each category (for the manage UI). */
   categoryCounts(): Promise<Map<string, number>>;
@@ -188,10 +219,9 @@ export interface LibraryRepository {
    * back when it rejects. Design §10.2 requires 分批事务写入 so an interrupted
    * import never leaves a manga half-written.
    *
-   * `work` receives no handle — implementations run it between BEGIN/COMMIT on
-   * the same connection, so ordinary repository calls inside it are transactional.
+   * Use the repository passed to `work` for all operations in the transaction.
    */
-  runInTransaction<T>(work: () => Promise<T>): Promise<T>;
+  runInTransaction<T>(work: (repository: LibraryRepository) => Promise<T>): Promise<T>;
   /** Backup-import journal (design §10.2 失败恢复 / 断点续传). */
   getLatestRunningRestoreSession(): Promise<RestoreSession | undefined>;
   getRestoreSession(sessionId: string): Promise<RestoreSession | undefined>;
@@ -242,10 +272,13 @@ export function nextCategoryId(taken: string[]): string {
 }
 
 /** Temporary deterministic repository used until ArkData is wired in. */
+export const OFFLINE_DOWNLOAD_DAMAGED: string = '离线页面缺失或损坏，请重试下载';
+
 export function matchingPageSnapshot(before: PageDescriptor[], after: PageDescriptor[]): boolean {
   return before.length === after.length && before.every((page: PageDescriptor, position: number): boolean => {
     const current = after[position];
     return page.index === current.index && page.url === current.url && page.localUri === current.localUri &&
+      page.ruleRevision === current.ruleRevision &&
       JSON.stringify(page.headers) === JSON.stringify(current.headers);
   });
 }
@@ -287,6 +320,7 @@ export function localComicPagePath(uri: string, directory: string, mangaId: stri
 export class InMemoryLibraryRepository implements LibraryRepository {
   private manga: MangaSummary[] = [];
   private chapters: ChapterSummary[] = [];
+  private chapterBackupPages: Map<string, number> = new Map<string, number>();
   private pages: Map<string, PageDescriptor[]> = new Map();
   private readonly pendingReadCleanup: Map<string, PendingReadCleanup> = new Map();
   private progress: Map<string, ReaderProgress> = new Map();
@@ -295,6 +329,7 @@ export class InMemoryLibraryRepository implements LibraryRepository {
   private mangaReaderSettings: Map<string, MangaReaderSettings> = new Map<string, MangaReaderSettings>();
   private localComicFingerprints: Map<string, string> = new Map<string, string>();
   private downloads: DownloadTask[] = [];
+  private bookDownloadBatches: Map<string, string[]> = new Map();
   private categories: LibraryCategory[] = [];
   private mangaCategories: Map<string, string[]> = new Map();
   private restoreSessions: Map<string, RestoreSession> = new Map();
@@ -346,6 +381,7 @@ export class InMemoryLibraryRepository implements LibraryRepository {
     }
     if (filters) {
       const current = filters;
+      const accountId = current.mangaUpdatesAccountId;
       const unreadIds = new Set<string>();
       const startedIds = new Set<string>();
       const bookmarkedIds = new Set<string>();
@@ -365,8 +401,9 @@ export class InMemoryLibraryRepository implements LibraryRepository {
         matchesShelfFilter(current.bookmarked, bookmarkedIds.has(item.id)) &&
         matchesShelfFilter(current.completed, item.backupDetails?.status === 2) &&
         matchesShelfFilter(current.customInterval ?? 'DISABLED', (this.sortMeta.get(item.id)?.fetchInterval ?? 0) < 0) &&
-        matchesShelfFilter(current.mangaUpdates ?? 'DISABLED',
-          item.backupDetails?.tracking?.some((track): boolean => track.syncId === MANGA_UPDATES_TRACKER_ID) ?? false));
+        (!accountId || matchesShelfFilter(current.mangaUpdates ?? 'DISABLED',
+          item.backupDetails?.tracking?.some((track): boolean => track.syncId === MANGA_UPDATES_TRACKER_ID &&
+            track.localAccountId === accountId) ?? false)));
     }
     return matched.map((item: MangaSummary): MangaSummary => ({
       backupDetails: item.backupDetails,
@@ -400,7 +437,7 @@ export class InMemoryLibraryRepository implements LibraryRepository {
       id: manga.id, title: manga.title, sourceId: manga.sourceId, coverUri: manga.coverUri,
       favorite: manga.favorite, unreadCount: manga.unreadCount,
       backupDetails: { artist: details.artist, author: details.author, description: details.description,
-        genre: details.genre, status: details.status, tracking: tracks, notes: details.notes }
+        aliases: details.aliases, genre: details.genre, status: details.status, tracking: tracks, notes: details.notes }
     });
   }
 
@@ -416,7 +453,7 @@ export class InMemoryLibraryRepository implements LibraryRepository {
       id: manga.id, title: manga.title, sourceId: manga.sourceId, coverUri: manga.coverUri,
       favorite: manga.favorite, unreadCount: manga.unreadCount,
       backupDetails: { artist: details?.artist, author: details?.author, description: details?.description,
-        genre: details?.genre ?? [], status: details?.status ?? 0, tracking: details?.tracking, notes }
+        aliases: details?.aliases, genre: details?.genre ?? [], status: details?.status ?? 0, tracking: details?.tracking, notes }
     });
   }
 
@@ -436,8 +473,23 @@ export class InMemoryLibraryRepository implements LibraryRepository {
     });
   }
 
-  async saveManga(manga: MangaSummary): Promise<void> {
+  async getManga(mangaId: string): Promise<MangaSummary | undefined> {
+    return this.manga.find((row: MangaSummary): boolean => row.id === mangaId);
+  }
+
+  async saveManga(manga: MangaSummary, mode?: 'insertIfMissing'): Promise<void> {
     const index: number = this.manga.findIndex((item: MangaSummary): boolean => item.id === manga.id);
+    const previous = this.manga[index];
+    if (previous && mode === 'insertIfMissing') return;
+    const meta = this.sortMeta.get(manga.id);
+    if (previous ? previous.favorite !== manga.favorite : manga.favorite && !(meta?.dateAdded && meta.dateAdded > 0)) {
+      this.sortMeta.set(manga.id, {
+        dateAdded: manga.favorite ? Date.now() : undefined,
+        lastRead: meta?.lastRead, latestUpload: meta?.latestUpload, chapterFetchedAt: meta?.chapterFetchedAt,
+        totalChapters: meta?.totalChapters, lastUpdate: meta?.lastUpdate, fetchInterval: meta?.fetchInterval,
+        nextUpdateAt: meta?.nextUpdateAt
+      });
+    }
     if (index >= 0) this.manga[index] = {
       id: manga.id, sourceId: manga.sourceId, title: manga.title, coverUri: manga.coverUri,
       favorite: manga.favorite, unreadCount: manga.unreadCount,
@@ -447,19 +499,42 @@ export class InMemoryLibraryRepository implements LibraryRepository {
     else this.manga.push(manga);
   }
 
-  async updateMangaRemoteDisplay(mangaId: string, sourceId: string, title?: string, coverUri?: string): Promise<void> {
+  async updateMangaRemoteDisplay(mangaId: string, sourceId: string, title?: string, coverUri?: string,
+    metadata?: MangaBackupDetails): Promise<void> {
     const index = this.manga.findIndex((item: MangaSummary): boolean => item.id === mangaId && item.sourceId === sourceId);
     if (index < 0) return;
     const item = this.manga[index];
     this.manga[index] = {
       id: item.id, sourceId: item.sourceId, title: title ?? item.title, coverUri: coverUri ?? item.coverUri,
       customCoverUri: item.customCoverUri, favorite: item.favorite, unreadCount: item.unreadCount,
-      backupDetails: item.backupDetails
+      backupDetails: metadata ? {
+        author: metadata.author, artist: metadata.artist, description: metadata.description, aliases: metadata.aliases,
+        genre: metadata.genre, status: metadata.status, tracking: item.backupDetails?.tracking, notes: item.backupDetails?.notes
+      } : item.backupDetails
     };
   }
 
   async saveMangaSortMeta(mangaId: string, meta: MangaSortMeta): Promise<void> {
     this.sortMeta.set(mangaId, meta);
+  }
+
+  async getStoredMangaSortMeta(mangaId: string): Promise<MangaSortMeta | undefined> {
+    return this.sortMeta.get(mangaId);
+  }
+
+  async getMangaReleaseMeta(mangaId: string): Promise<MangaSortMeta | undefined> {
+    const previous = this.sortMeta.get(mangaId);
+    if (!previous) return undefined;
+    return { lastUpdate: previous.lastUpdate, fetchInterval: previous.fetchInterval, nextUpdateAt: previous.nextUpdateAt };
+  }
+
+  async saveMangaReleaseMeta(mangaId: string, fetchInterval: number, nextUpdateAt: number, lastUpdate?: number): Promise<void> {
+    const previous = this.sortMeta.get(mangaId);
+    this.sortMeta.set(mangaId, {
+      dateAdded: previous?.dateAdded, lastRead: previous?.lastRead, latestUpload: previous?.latestUpload,
+      chapterFetchedAt: previous?.chapterFetchedAt, totalChapters: previous?.totalChapters,
+      lastUpdate: lastUpdate ?? previous?.lastUpdate, fetchInterval, nextUpdateAt
+    });
   }
 
   async listMangaSortMeta(): Promise<Map<string, MangaSortMeta>> {
@@ -527,6 +602,40 @@ export class InMemoryLibraryRepository implements LibraryRepository {
     this.detachManga(mangaId);
   }
 
+  private clearableMangaIds(): string[] {
+    const protectedIds = new Set<string>(this.progress.keys());
+    for (const entry of this.history) protectedIds.add(entry.mangaId);
+    for (const chapter of this.chapters) {
+      if (chapter.downloaded || chapter.read || chapter.bookmark === true || (this.chapterBackupPages.get(chapter.id) ?? 0) > 0 ||
+        this.pendingReadCleanup.has(chapter.id) ||
+        (this.pages.get(chapter.id) ?? []).some((page: PageDescriptor): boolean => (page.localUri ?? '') !== '')) {
+        protectedIds.add(chapter.mangaId);
+      }
+    }
+    for (const task of this.downloads) {
+      protectedIds.add(task.mangaId);
+    }
+    return this.manga.filter((manga: MangaSummary): boolean => {
+      const id = manga.id;
+      const sort = this.sortMeta.get(id);
+      return !manga.favorite && manga.sourceId !== '' && !protectedIds.has(id) && !manga.customCoverUri &&
+        !manga.backupDetails?.notes && !manga.backupDetails?.tracking?.length &&
+        !this.mangaCategories.get(id)?.length && !this.mangaReaderSettings.has(id) &&
+        (this.chapterFlags.get(id) ?? '0') === '0' && !this.excludedScanlators.get(id)?.length &&
+        (sort?.lastRead ?? 0) <= 0 && (sort?.fetchInterval ?? 0) >= 0;
+    }).map((manga: MangaSummary): string => manga.id);
+  }
+
+  async countClearableManga(): Promise<number> {
+    return this.clearableMangaIds().length;
+  }
+
+  async clearCachedManga(): Promise<number> {
+    const ids = this.clearableMangaIds();
+    for (const id of ids) this.detachManga(id);
+    return ids.length;
+  }
+
   async removeLocalComic(mangaId: string, directory: string): Promise<string[] | undefined> {
     if (!localComicKey(mangaId) || !this.manga.some((item: MangaSummary): boolean => item.id === mangaId && item.sourceId === '')) {
       return undefined;
@@ -543,8 +652,10 @@ export class InMemoryLibraryRepository implements LibraryRepository {
     }
     this.detachManga(mangaId);
     for (const manga of this.manga) {
-      const cover: string | undefined = localComicPagePath(manga.coverUri ?? '', directory, mangaId);
-      if (cover) candidates.delete(cover);
+      for (const uri of [manga.coverUri ?? '', manga.customCoverUri ?? '']) {
+        const cover = localComicPagePath(uri, directory, mangaId);
+        if (cover) candidates.delete(cover);
+      }
     }
     this.pages.forEach((pages: PageDescriptor[]): void => {
       for (const page of pages) {
@@ -576,7 +687,10 @@ export class InMemoryLibraryRepository implements LibraryRepository {
     this.manga = this.manga.filter((item: MangaSummary): boolean => item.id !== mangaId);
     this.sortMeta.delete(mangaId);
     for (const chapter of this.chapters) {
-      if (chapter.mangaId === mangaId) this.pages.delete(chapter.id);
+      if (chapter.mangaId === mangaId) {
+        this.pages.delete(chapter.id);
+        this.chapterBackupPages.delete(chapter.id);
+      }
     }
     this.chapters = this.chapters.filter((item: ChapterSummary): boolean => item.mangaId !== mangaId);
     // Mirror the DB's ON DELETE CASCADE: chapter/page/history rows go away with
@@ -592,10 +706,21 @@ export class InMemoryLibraryRepository implements LibraryRepository {
       if (id === mangaId) this.localComicFingerprints.delete(fingerprint);
     });
     this.downloads = this.downloads.filter((item: DownloadTask): boolean => item.mangaId !== mangaId);
+    this.bookDownloadBatches.delete(mangaId);
   }
 
   async listChapters(mangaId: string): Promise<ChapterSummary[]> {
-    return this.chapters.filter((item: ChapterSummary): boolean => item.mangaId === mangaId).slice();
+    const history = new Map<string, number>();
+    for (const item of this.history) {
+      if (item.mangaId === mangaId) history.set(item.chapterId, item.pageIndex);
+    }
+    return this.chapters.filter((item: ChapterSummary): boolean => item.mangaId === mangaId)
+      .map((item: ChapterSummary): ChapterSummary => ({
+        id: item.id, mangaId: item.mangaId, name: item.name, chapterNumber: item.chapterNumber,
+        read: item.read, downloaded: item.downloaded, pageCount: item.pageCount, bookmark: item.bookmark,
+        dateFetch: item.dateFetch, dateUpload: item.dateUpload, sourceOrder: item.sourceOrder,
+        scanlator: item.scanlator, lastPageRead: history.get(item.id) ?? this.chapterBackupPages.get(item.id)
+      }));
   }
 
   async getChapterFlags(mangaId: string): Promise<string> {
@@ -637,22 +762,26 @@ export class InMemoryLibraryRepository implements LibraryRepository {
     if (merged.size > 0) this.excludedScanlators.set(mangaId, Array.from(merged));
   }
 
-  async listUpdates(hideExcludedScanlators: boolean = false, recentAfter?: number): Promise<UpdateItem[]> {
+  async listUpdates(hideExcludedScanlators: boolean = false, recentAfter?: number, fetchedAfter?: number): Promise<UpdateItem[]> {
     const rows: UpdateItem[] = [];
     for (const chapter of this.chapters) {
       if (hideExcludedScanlators && !this.isChapterVisible(chapter)) continue;
       const manga = this.manga.find((item: MangaSummary): boolean => item.id === chapter.mangaId);
       if (!manga) continue;
+      const fetched = Number(chapter.dateFetch ?? 0);
+      const published = Number(chapter.dateUpload ?? 0) || fetched;
       if (recentAfter === undefined ? chapter.read : (!manga.favorite ||
-        !(Number(chapter.dateFetch ?? 0) > (this.sortMeta.get(chapter.mangaId)?.dateAdded ?? 0)) ||
-        !(Number(chapter.dateUpload ?? 0) > recentAfter))) continue;
+        fetched <= (this.sortMeta.get(chapter.mangaId)?.dateAdded ?? 0) ||
+        !(published > recentAfter || (fetchedAfter !== undefined && fetched > fetchedAfter)))) continue;
       const progress = this.progress.get(chapter.mangaId);
       const lastPageRead = progress?.chapterId === chapter.id ? progress.pageIndex :
-        this.history.find((item: ReadingHistoryItem): boolean => item.chapterId === chapter.id)?.pageIndex ?? 0;
+        this.history.find((item: ReadingHistoryItem): boolean => item.chapterId === chapter.id)?.pageIndex ??
+        this.chapterBackupPages.get(chapter.id) ?? 0;
       rows.push({
         chapterId: chapter.id, mangaId: chapter.mangaId, mangaTitle: manga.title, chapterName: chapter.name,
         pageCount: chapter.pageCount, updatedAt: Date.now(), dateFetch: chapter.dateFetch, coverUri: manga.customCoverUri ?? manga.coverUri,
-        read: chapter.read, bookmark: chapter.bookmark ?? false, downloaded: chapter.downloaded, lastPageRead
+        read: chapter.read, bookmark: chapter.bookmark ?? false, downloaded: chapter.downloaded, lastPageRead,
+        hasPageOffset: progress?.chapterId === chapter.id && progress.scrollRatio > 0
       });
     }
     rows.sort((a: UpdateItem, b: UpdateItem): number => Number(b.dateFetch ?? 0) - Number(a.dateFetch ?? 0));
@@ -691,7 +820,53 @@ export class InMemoryLibraryRepository implements LibraryRepository {
     } else this.chapters.push(chapter);
   }
 
-  async markChapterRead(chapterId: string, read: boolean, includeDuplicates: boolean = false): Promise<void> {
+  async saveRemoteChapter(chapter: RemoteChapterMetadata): Promise<void> {
+    await this.saveRemoteChapters(chapter.mangaId, [chapter]);
+  }
+
+  async saveRemoteChapters(mangaId: string, chapters: RemoteChapterMetadata[]): Promise<string[]> {
+    if (chapters.length === 0) return [];
+    if (!this.manga.some((manga: MangaSummary): boolean => manga.id === mangaId)) {
+      throw new Error(`章节所属漫画不存在：${mangaId}`);
+    }
+    const positions = new Map<string, number>();
+    for (let index = 0; index < this.chapters.length; index++) positions.set(this.chapters[index].id, index);
+    const added: string[] = [];
+    let changed = false;
+    for (const chapter of chapters) {
+      const position = positions.get(chapter.id);
+      const previous = position === undefined ? undefined : this.chapters[position];
+      const updated: ChapterSummary = {
+        id: chapter.id, mangaId, name: chapter.name, chapterNumber: chapter.chapterNumber,
+        read: previous?.read ?? false, downloaded: previous?.downloaded ?? false, pageCount: previous?.pageCount ?? 0,
+        bookmark: previous?.bookmark, dateFetch: previous ? previous.dateFetch : chapter.dateFetch,
+        dateUpload: chapter.dateUpload ?? previous?.dateUpload, sourceOrder: chapter.sourceOrder,
+        scanlator: chapter.scanlator ?? previous?.scanlator
+      };
+      if (!previous || previous.name !== updated.name || previous.chapterNumber !== updated.chapterNumber ||
+        previous.sourceOrder !== updated.sourceOrder || previous.dateUpload !== updated.dateUpload ||
+        previous.scanlator !== updated.scanlator) changed = true;
+      if (position !== undefined) this.chapters[position] = updated;
+      else {
+        positions.set(chapter.id, this.chapters.length);
+        this.chapters.push(updated);
+        added.push(chapter.id);
+      }
+    }
+    if (changed) {
+      const meta = this.sortMeta.get(mangaId);
+      this.sortMeta.set(mangaId, {
+        dateAdded: meta?.dateAdded, lastRead: meta?.lastRead, latestUpload: meta?.latestUpload,
+        chapterFetchedAt: meta?.chapterFetchedAt, totalChapters: meta?.totalChapters,
+        fetchInterval: meta?.fetchInterval, nextUpdateAt: meta?.nextUpdateAt, lastUpdate: Date.now()
+      });
+    }
+    return added;
+  }
+
+  async markChapterRead(chapterId: string, read: boolean, includeDuplicates: boolean = false,
+    canWrite?: () => boolean): Promise<void> {
+    if (canWrite?.() === false) return;
     // Route through saveChapter instead of rebuilding the object here: ArkTS
     // forbids object spread, and every hand-written rebuild kept dropping newly
     // added fields (sourceOrder, scanlator). saveChapter's `?? previous` merge
@@ -703,13 +878,15 @@ export class InMemoryLibraryRepository implements LibraryRepository {
     if (read && includeDuplicates && chapter.chapterNumber >= 0) {
       const duplicates = this.chapters.filter((item: ChapterSummary): boolean => !item.read &&
         item.id !== chapterId && item.mangaId === chapter.mangaId && item.chapterNumber === chapter.chapterNumber);
-      for (const duplicate of duplicates) await this.markChapterRead(duplicate.id, true);
+      for (const duplicate of duplicates) await this.markChapterRead(duplicate.id, true, false, canWrite);
+      if (canWrite?.() === false) return;
     }
     await this.saveChapter({
       id: chapter.id, mangaId: chapter.mangaId, name: chapter.name,
       chapterNumber: chapter.chapterNumber, read,
       downloaded: chapter.downloaded, pageCount: chapter.pageCount
     });
+    if (!read && this.chapterBackupPages.has(chapterId)) this.chapterBackupPages.set(chapterId, 0);
   }
 
   async markChapterBookmarked(chapterId: string, bookmark: boolean): Promise<void> {
@@ -775,7 +952,7 @@ export class InMemoryLibraryRepository implements LibraryRepository {
   }
 
   async commitDownloadedPage(taskId: string, chapterId: string, page: PageDescriptor, localUri: string,
-    completedPages: number): Promise<'saved' | 'stopped' | 'changed'> {
+    completedPages: number, retiredFiles?: string[]): Promise<'saved' | 'stopped' | 'changed'> {
     const taskIndex = this.downloads.findIndex((task: DownloadTask): boolean =>
       task.id === taskId && task.chapterId === chapterId && task.state === 'running');
     if (taskIndex < 0) return 'stopped';
@@ -783,11 +960,19 @@ export class InMemoryLibraryRepository implements LibraryRepository {
     if (!pages) return 'changed';
     const index = pages.findIndex((item: PageDescriptor): boolean => item.index === page.index);
     const current = pages[index];
-    if (!current || current.url !== page.url || current.localUri !== page.localUri ||
+    if (!current || current.url !== page.url || current.localUri !== page.localUri || current.ruleRevision !== page.ruleRevision ||
       JSON.stringify(current.headers) !== JSON.stringify(page.headers)) return 'changed';
-    pages[index] = { index: current.index, url: current.url, headers: current.headers, localUri };
+    pages[index] = { index: current.index, url: current.url, headers: current.headers, localUri, ruleRevision: current.ruleRevision };
     const task = this.downloads[taskIndex];
     await this.updateDownloadTask(task.id, task.state, completedPages, task.error);
+    const previousUri = retiredFiles && page.localUri?.startsWith('file://') ? page.localUri : undefined;
+    if (previousUri && previousUri !== localUri) {
+      const path = previousUri.substring(7);
+      const referenced = Array.from(this.pages.values()).some((chapterPages: PageDescriptor[]): boolean =>
+        chapterPages.some((item: PageDescriptor): boolean => item.localUri === previousUri || item.localUri === path ||
+          item.url === previousUri || item.url === path));
+      if (!referenced) retiredFiles?.push(previousUri);
+    }
     return 'saved';
   }
 
@@ -799,7 +984,7 @@ export class InMemoryLibraryRepository implements LibraryRepository {
       !this.chapters.some((chapter: ChapterSummary): boolean => chapter.id === chapterId)) return 'changed';
     if (allLocal && archive) {
       this.pages.set(chapterId, auditedPages.map((page: PageDescriptor): PageDescriptor => ({
-        index: page.index, url: page.url, headers: page.headers, localUri: archive.uri
+        index: page.index, url: page.url, headers: page.headers, localUri: archive.uri, ruleRevision: page.ruleRevision
       })));
       const retired = new Set<string>();
       for (const page of auditedPages) {
@@ -822,11 +1007,18 @@ export class InMemoryLibraryRepository implements LibraryRepository {
   }
 
   async reconcileCompletedDownloads(chapterId: string, localPages: number, totalPages: number, auditedPages?: PageDescriptor[]): Promise<void> {
+    const complete: boolean = totalPages > 0 && localPages === totalPages;
     if (auditedPages) {
       if (!matchingPageSnapshot(auditedPages, this.pages.get(chapterId) ?? [])) return;
-      await this.markChapterDownloaded(chapterId, false);
+      const affected = this.downloads.filter((task: DownloadTask): boolean => task.chapterId === chapterId &&
+        (complete ? task.state === 'failed' && task.error === OFFLINE_DOWNLOAD_DAMAGED : task.state === 'completed'));
+      if (!complete || affected.length > 0) await this.markChapterDownloaded(chapterId, complete);
+      for (const task of affected) {
+        await this.updateDownloadTask(task.id, complete ? 'completed' : 'failed', localPages,
+          complete ? undefined : OFFLINE_DOWNLOAD_DAMAGED, totalPages);
+      }
+      return;
     }
-    const complete: boolean = totalPages > 0 && localPages === totalPages;
     for (const task of this.downloads) {
       if (task.chapterId !== chapterId || task.state !== 'completed' ||
         (complete && task.completedPages === localPages && task.totalPages === totalPages)) continue;
@@ -836,12 +1028,30 @@ export class InMemoryLibraryRepository implements LibraryRepository {
   }
 
   async getProgress(mangaId: string): Promise<ReaderProgress | undefined> { return this.progress.get(mangaId); }
-  async saveProgress(progress: ReaderProgress): Promise<void> { this.progress.set(progress.mangaId, progress); }
+  async saveProgress(progress: ReaderProgress, canWrite?: () => boolean): Promise<void> {
+    if (canWrite?.() !== false) this.progress.set(progress.mangaId, progress);
+  }
 
-  async recordHistory(mangaId: string, chapterId: string, pageIndex: number, readAt?: number): Promise<void> {
+  async getChapterBackupPage(mangaId: string, chapterId: string): Promise<number> {
+    return this.chapters.some((item: ChapterSummary): boolean => item.id === chapterId && item.mangaId === mangaId)
+      ? this.chapterBackupPages.get(chapterId) ?? 0 : 0;
+  }
+
+  async saveChapterBackupPageIfMissing(mangaId: string, chapterId: string, pageIndex: number): Promise<void> {
+    if (this.chapterBackupPages.has(chapterId) || this.progress.get(mangaId)?.chapterId === chapterId ||
+      this.history.some((item: ReadingHistoryItem): boolean => item.chapterId === chapterId && item.mangaId === mangaId)) return;
+    if (this.chapters.some((item: ChapterSummary): boolean => item.id === chapterId && item.mangaId === mangaId)) {
+      this.chapterBackupPages.set(chapterId, pageIndex);
+    }
+  }
+
+  async recordHistory(mangaId: string, chapterId: string, pageIndex: number, readAt?: number,
+    canWrite?: () => boolean): Promise<void> {
+    if (canWrite?.() === false) return;
     const manga: MangaSummary | undefined = this.manga.find((item: MangaSummary): boolean => item.id === mangaId);
     const chapter: ChapterSummary | undefined = this.chapters.find((item: ChapterSummary): boolean => item.id === chapterId);
     if (!manga || !chapter) return;
+    if (this.chapterBackupPages.has(chapterId)) this.chapterBackupPages.set(chapterId, 0);
     const when: number = readAt !== undefined && Number.isFinite(readAt) && readAt > 0 ? readAt : Date.now();
     this.history = this.history.filter((item: ReadingHistoryItem): boolean => item.chapterId !== chapterId);
     this.history.unshift({
@@ -943,7 +1153,30 @@ export class InMemoryLibraryRepository implements LibraryRepository {
       lastResult
     };
   }
+  async getDownloadTask(id: string): Promise<DownloadTask | undefined> {
+    return this.downloads.find((task: DownloadTask): boolean => task.id === id);
+  }
   async listDownloadTasks(): Promise<DownloadTask[]> { return this.downloads.slice(); }
+  async listBookDownloadBatches(): Promise<BookDownloadBatch[]> {
+    const result: BookDownloadBatch[] = [];
+    for (const entry of this.bookDownloadBatches.entries()) {
+      const mangaId = entry[0];
+      const ids = new Set(entry[1]);
+      const chapters = this.chapters.filter((chapter: ChapterSummary): boolean =>
+        chapter.mangaId === mangaId && ids.has(chapter.id));
+      if (chapters.length === 0) continue;
+      result.push({
+        mangaId,
+        chapterIds: chapters.map((chapter: ChapterSummary): string => chapter.id),
+        downloadedChapterIds: chapters.filter((chapter: ChapterSummary): boolean => chapter.downloaded)
+          .map((chapter: ChapterSummary): string => chapter.id)
+      });
+    }
+    return result;
+  }
+  async saveBookDownloadBatch(mangaId: string, chapterIds: string[]): Promise<void> {
+    this.bookDownloadBatches.set(mangaId, chapterIds.slice());
+  }
   async reorderDownloads(ids: string[]): Promise<void> {
     const order = new Map<string, number>();
     ids.forEach((id: string, index: number) => order.set(id, index));
@@ -991,7 +1224,7 @@ export class InMemoryLibraryRepository implements LibraryRepository {
       const uri = managedDownloadUri(page, managedDirectory);
       if (!detachEligible || uri === undefined) return page;
       detached.add(uri);
-      return { index: page.index, url: page.url, headers: page.headers };
+      return { index: page.index, url: page.url, headers: page.headers, ruleRevision: page.ruleRevision };
     });
     if (detached.size > 0) {
       this.pages.set(chapterId, remaining);
@@ -1019,7 +1252,10 @@ export class InMemoryLibraryRepository implements LibraryRepository {
   async updateDownloadTask(id: string, state: DownloadState, completedPages?: number, error?: string, totalPages?: number, expectedStates?: DownloadState[]): Promise<void> {
     const item: DownloadTask | undefined = this.downloads.find((task: DownloadTask): boolean => task.id === id);
     if (!item || (expectedStates !== undefined && !expectedStates.includes(item.state))) return;
-    await this.saveDownloadTask({ id: item.id, mangaId: item.mangaId, chapterId: item.chapterId, mangaTitle: item.mangaTitle, chapterName: item.chapterName, state, completedPages: completedPages ?? item.completedPages, totalPages: totalPages ?? item.totalPages, error, updatedAt: Date.now() });
+    await this.saveDownloadTask({ id: item.id, mangaId: item.mangaId, chapterId: item.chapterId, mangaTitle: item.mangaTitle,
+      chapterName: item.chapterName, state, completedPages: completedPages ?? item.completedPages,
+      totalPages: totalPages ?? item.totalPages, error, sourceId: item.sourceId, sourceName: item.sourceName,
+      chapterNumber: item.chapterNumber, dateUpload: item.dateUpload, updatedAt: Date.now() });
   }
 
   async listCategories(): Promise<LibraryCategory[]> {
@@ -1050,12 +1286,27 @@ export class InMemoryLibraryRepository implements LibraryRepository {
     });
   }
 
+  async listMangaCategories(): Promise<Map<string, string[]>> {
+    const links = new Map<string, string[]>();
+    this.mangaCategories.forEach((ids: string[], mangaId: string) => { links.set(mangaId, ids.slice()); });
+    return links;
+  }
+
   async listMangaCategoryIds(mangaId: string): Promise<string[]> {
     return (this.mangaCategories.get(mangaId) ?? []).slice();
   }
 
   async setMangaCategories(mangaId: string, categoryIds: string[]): Promise<void> {
     this.mangaCategories.set(mangaId, categoryIds.slice());
+  }
+
+  async setMangaCategoryMembership(mangaId: string, categoryId: string, selected: boolean): Promise<void> {
+    const current = this.mangaCategories.get(mangaId) ?? [];
+    if (!selected) {
+      this.mangaCategories.set(mangaId, current.filter((id: string): boolean => id !== categoryId));
+    } else if (!current.includes(categoryId)) {
+      this.mangaCategories.set(mangaId, current.concat(categoryId));
+    }
   }
 
   async addMangaToCategory(mangaIds: string[], categoryId: string): Promise<void> {
@@ -1082,10 +1333,12 @@ export class InMemoryLibraryRepository implements LibraryRepository {
    * snapshot if `work` throws. Keeps the harness able to test rollback semantics
    * without ArkData.
    */
-  async runInTransaction<T>(work: () => Promise<T>): Promise<T> {
+  async runInTransaction<T>(work: (repository: LibraryRepository) => Promise<T>): Promise<T> {
     const mangaSnapshot: MangaSummary[] = this.manga.map((item: MangaSummary): MangaSummary => item);
     const chapterSnapshot: ChapterSummary[] = this.chapters.map((item: ChapterSummary): ChapterSummary => item);
+    const chapterBackupPagesSnapshot = new Map(this.chapterBackupPages);
     const downloadSnapshot: DownloadTask[] = this.downloads.slice();
+    const bookBatchSnapshot = new Map(this.bookDownloadBatches);
     const categorySnapshot: LibraryCategory[] = this.categories.map((item: LibraryCategory): LibraryCategory => item);
     const linkSnapshot: Map<string, string[]> = new Map<string, string[]>();
     this.mangaCategories.forEach((ids: string[], mangaId: string): void => {
@@ -1110,12 +1363,16 @@ export class InMemoryLibraryRepository implements LibraryRepository {
     const scanlatorSnapshot: Map<string, string[]> = new Map<string, string[]>();
     this.excludedScanlators.forEach((value: string[], key: string): void => { scanlatorSnapshot.set(key, value.slice()); });
     const historySnapshot: ReadingHistoryItem[] = this.history.map((item: ReadingHistoryItem): ReadingHistoryItem => item);
+    const restoreSessionSnapshot = new Map<string, RestoreSession>(this.restoreSessions);
+    const restoreEntrySnapshot = this.restoreEntries.slice();
     try {
-      return await work();
+      return await work(this);
     } catch (error) {
       this.manga = mangaSnapshot;
       this.chapters = chapterSnapshot;
+      this.chapterBackupPages = chapterBackupPagesSnapshot;
       this.downloads = downloadSnapshot;
+      this.bookDownloadBatches = bookBatchSnapshot;
       this.categories = categorySnapshot;
       this.mangaCategories = linkSnapshot;
       this.progress = progressSnapshot;
@@ -1126,6 +1383,8 @@ export class InMemoryLibraryRepository implements LibraryRepository {
       this.mangaReaderSettings = mangaReaderSettingsSnapshot;
       this.localComicFingerprints = fingerprintSnapshot;
       this.excludedScanlators = scanlatorSnapshot;
+      this.restoreSessions = restoreSessionSnapshot;
+      this.restoreEntries = restoreEntrySnapshot;
       // ArkTS (arkts-limited-throw) forbids rethrowing an untyped catch value.
       throw error instanceof Error ? error : new Error(String(error));
     }

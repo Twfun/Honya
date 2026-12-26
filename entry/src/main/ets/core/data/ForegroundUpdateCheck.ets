@@ -8,10 +8,10 @@
  */
 
 import { LibraryRepository } from '../library/LibraryRepository';
-import type { LibraryUpdateOutcome } from './LibraryUpdateRuntime';
+import type { LibraryUpdateAllowed, LibraryUpdateOutcome } from './LibraryUpdateRuntime';
 import { decideForegroundCheck } from './UpdateSchedule';
 
-export type ForegroundUpdateRunner = () => Promise<LibraryUpdateOutcome[]>;
+export type ForegroundUpdateRunner = (allowed?: LibraryUpdateAllowed) => Promise<LibraryUpdateOutcome[]>;
 
 export interface UpdateCheckResult {
   /** A check ran, including one already in progress when requested. */
@@ -25,8 +25,10 @@ export interface UpdateCheckResult {
    * success, so `completed` is false there too.
    */
   readonly completed: boolean;
-  /** Human-readable summary stored in the schedule row after an attempt. */
+  readonly paused?: boolean;
+  /** Human-readable summary of the attempt and any schedule record error. */
   readonly summary: string;
+  readonly recordError?: string;
   readonly failed: number;
   readonly newChapters: number;
   readonly outcomes: LibraryUpdateOutcome[];
@@ -46,9 +48,10 @@ export function activeUpdateCheck(repository: LibraryRepository): Promise<Update
 export function runForegroundUpdateCheck(
   repository: LibraryRepository,
   runner: ForegroundUpdateRunner,
-  now: number
+  now: number,
+  allowed?: LibraryUpdateAllowed
 ): Promise<UpdateCheckResult> {
-  return startUpdateCheck(repository, runner, now, false);
+  return startUpdateCheck(repository, runner, now, false, true, allowed);
 }
 
 export function runManualUpdateCheck(
@@ -65,22 +68,34 @@ function startUpdateCheck(
   runner: ForegroundUpdateRunner,
   now: number,
   manual: boolean,
-  recordGlobalResult: boolean = true
+  recordGlobalResult: boolean = true,
+  allowed?: LibraryUpdateAllowed
 ): Promise<UpdateCheckResult> {
   const active = inFlight.get(repository);
   if (active) {
+    const resume = (): Promise<UpdateCheckResult> =>
+      startUpdateCheck(repository, runner, now, manual, recordGlobalResult, allowed);
     if (!recordGlobalResult || !active.recordsGlobalResult) {
-      return active.result.then(() => startUpdateCheck(repository, runner, now, manual, recordGlobalResult));
+      return active.result.then(resume, resume);
     }
-    if (!manual) return active.result;
     return active.result.then((result: UpdateCheckResult): Promise<UpdateCheckResult> | UpdateCheckResult =>
-      result.attempted ? result : runManualUpdateCheck(repository, runner, now));
+      result.paused || (manual && !result.attempted) ? resume() : result,
+      (error: Error): Promise<UpdateCheckResult> => {
+        if (manual) return resume();
+        throw error;
+      });
   }
 
   const pending = Promise.resolve().then(async (): Promise<UpdateCheckResult> => {
     if (manual) return runUpdateCheck(repository, runner, now, '用户手动触发', recordGlobalResult);
     const decision = decideForegroundCheck(await repository.getUpdateSchedule(), now, true);
-    if (decision.run) return runUpdateCheck(repository, runner, now, decision.reason, true);
+    if (decision.run) {
+      if (allowed && !await allowed().catch((): boolean => false)) {
+        return { attempted: false, reason: '自动检查条件已变化', completed: false, paused: true,
+          summary: '', failed: 0, newChapters: 0, outcomes: [] };
+      }
+      return runUpdateCheck(repository, runner, now, decision.reason, true, allowed);
+    }
     return { attempted: false, reason: decision.reason, completed: false, summary: '', failed: 0, newChapters: 0, outcomes: [] };
   }).finally(() => {
     inFlight.delete(repository);
@@ -94,16 +109,20 @@ async function runUpdateCheck(
   runner: ForegroundUpdateRunner,
   now: number,
   reason: string,
-  recordGlobalResult: boolean
+  recordGlobalResult: boolean,
+  allowed?: LibraryUpdateAllowed
 ): Promise<UpdateCheckResult> {
-  let outcomes: LibraryUpdateOutcome[];
+  let paused = false;
+  const guard: LibraryUpdateAllowed | undefined = allowed ? async (): Promise<boolean> => {
+    if (!paused && !await allowed().catch((): boolean => false)) paused = true;
+    return !paused;
+  } : undefined;
+  let outcomes: LibraryUpdateOutcome[] = [];
+  let failure: string | undefined;
   try {
-    outcomes = await runner();
+    outcomes = await runner(guard);
   } catch (error) {
-    const message: string = error instanceof Error ? error.message : String(error);
-    const summary = `检查未完成：${message}`;
-    if (recordGlobalResult) await repository.saveUpdateCheckResult(undefined, summary);
-    return { attempted: true, reason, completed: false, summary, failed: 0, newChapters: 0, outcomes: [] };
+    failure = error instanceof Error ? error.message : String(error);
   }
 
   let failed: number = 0;
@@ -112,13 +131,24 @@ async function runUpdateCheck(
     if (outcome.error.length > 0) failed++;
     newChapters += outcome.newChapters;
   }
-  const summary: string = `检查 ${outcomes.length} 部，新增 ${newChapters} 章，失败 ${failed} 部`;
+  let summary: string = failure === undefined
+    ? `${paused ? '已暂停，已检查' : '检查'} ${outcomes.length} 部，新增 ${newChapters} 章，失败 ${failed} 部`
+    : `检查未完成：${failure}`;
   // If EVERY manga failed (e.g. offline, sources removed), do NOT record a
   // successful timestamp: throttling a totally failed run for 12h would hide
   // the problem and fabricate success. Keep the previous lastCheckAt so the
   // next foreground retries; still persist the visible failure summary.
   // An empty library is a legitimate no-op success (nothing to check).
   const allFailed: boolean = outcomes.length > 0 && failed === outcomes.length;
-  if (recordGlobalResult) await repository.saveUpdateCheckResult(allFailed ? undefined : now, summary);
-  return { attempted: true, reason, completed: !allFailed, summary, failed, newChapters, outcomes };
+  const completed = failure === undefined && !allFailed && !paused;
+  let recordError: string | undefined;
+  if (recordGlobalResult) {
+    try {
+      await repository.saveUpdateCheckResult(completed ? now : undefined, summary);
+    } catch (_) {
+      recordError = '检查记录未保存';
+      summary += `（${recordError}）`;
+    }
+  }
+  return { attempted: true, reason, completed, paused, summary, recordError, failed, newChapters, outcomes };
 }

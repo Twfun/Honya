@@ -1,11 +1,35 @@
-import { SourceChapter } from '../SourceAdapterContracts';
+import { SourceChapter, SourceMangaDetails } from '../SourceAdapterContracts';
 
-const API: string = 'https://api.globalcomix.com';
+export const GLOBALCOMIX_ORIGIN = 'https://api.globalcomix.com';
 const UUID: string = '[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}';
 const READER: RegExp = new RegExp('^/v1/readV2/(' + UUID + ')$');
 interface Meta { code?: number; user_id?: number; }
 interface Paging { page?: number; per_page?: number; total_pages?: number; total_results?: number; }
-interface Page { id?: number; release_id?: number; comic_id?: number; lang_id?: string; order?: number; is_active?: number; is_page_paid?: boolean; display_paid_access_block?: boolean; desktop_image_url?: string; }
+interface Page {
+  id?: number;
+  release_id?: number;
+  comic_id?: number;
+  lang_id?: string;
+  order?: number;
+  is_active?: number;
+  is_page_paid?: boolean;
+  display_paid_access_block?: boolean;
+  mobile_image_url?: string;
+  desktop_image_url?: string;
+}
+interface ComicLanguage { comic_id?: number; lang_id?: string; name?: string; description?: string; }
+interface Comic {
+  id?: number;
+  slug?: string;
+  name?: string;
+  description?: string;
+  image_url?: string;
+  status_name?: string;
+  category_name?: string;
+  comic_langs?: ComicLanguage[];
+}
+interface ComicPayload { results?: Comic; }
+interface ComicResponse { meta?: Meta; payload?: ComicPayload; error?: Object | null; }
 interface Release { id?: number; key?: string; comic_id?: number; comic_slug?: string; lang_id?: string; title?: string; chapter?: string; order?: number; premium_only?: number; is_free?: boolean; is_public_now?: boolean; is_open?: number; is_published?: number; is_deleted?: number; page_count?: number; page_objects?: Page[]; }
 interface CatalogPayload { results?: Release[]; pagination?: Paging; }
 interface CatalogResponse { meta?: Meta; payload?: CatalogPayload; error?: Object | null; }
@@ -19,7 +43,51 @@ function eligible(release: Release): boolean {
     release.is_open === 1 && release.is_published === 1 && release.is_deleted === 0;
 }
 function validId(id: number | undefined): boolean { return typeof id === 'number' && Number.isSafeInteger(id) && id > 0; }
-function relative(address: string): string { return address.startsWith(API + '/') ? address.substring(API.length) : address; }
+function relative(address: string): string { return address.startsWith(GLOBALCOMIX_ORIGIN + '/') ? address.substring(GLOBALCOMIX_ORIGIN.length) : address; }
+export function globalComixSlug(address: string): string {
+  return /^\/v1\/read\/([a-z0-9][a-z0-9-]{0,180})$/.exec(relative(address))?.[1] ?? '';
+}
+export function globalComixChapterPath(address: string): string {
+  const path = relative(address);
+  if (!READER.test(path)) throw new Error('GlobalComix 章节地址无效');
+  return path;
+}
+export function globalComixWebAddress(address: string): string {
+  const slug = globalComixSlug(address);
+  return slug ? 'https://globalcomix.com/c/' + slug : '';
+}
+function readComic(body: string, address: string): Comic {
+  const response = JSON.parse(body) as ComicResponse;
+  const comic = response?.payload?.results;
+  const slug = globalComixSlug(address);
+  if (!slug || !anonymous(response?.meta, response?.error) || comic?.slug !== slug || !validId(comic.id)) {
+    throw new Error('GlobalComix 作品归属或官方游客响应无效');
+  }
+  return comic;
+}
+export function globalComixDirectoryPath(body: string, address: string): string {
+  return '/v1/comics/' + readComic(body, address).id + '/releases?lang_id=cn&all=true';
+}
+export function readGlobalComixDetails(body: string, address: string, sourceId: string): SourceMangaDetails {
+  const comic = readComic(body, address);
+  const chinese = Array.isArray(comic.comic_langs) ? comic.comic_langs.find((lang: ComicLanguage): boolean =>
+    lang?.lang_id === 'cn' && lang.comic_id === comic.id) : undefined;
+  const title = chinese?.name || comic.name;
+  if (!title) throw new Error('GlobalComix 作品名称无效');
+  return {
+    remoteId: address, sourceId, title, description: chinese?.description || comic.description,
+    aliases: comic.name && comic.name !== title ? [comic.name] : [],
+    coverUri: comic.image_url?.startsWith('https://globalcomix.com/') ? comic.image_url : undefined,
+    detailUrl: globalComixWebAddress(address), status: comic.status_name,
+    genres: comic.category_name ? [comic.category_name] : []
+  };
+}
+export function globalComixHasNext(json: Object | undefined, page: number): boolean {
+  const response = json as CatalogResponse | undefined;
+  if (!anonymous(response?.meta, response?.error)) throw new Error('GlobalComix 官方游客响应无效');
+  const paging = response?.payload?.pagination;
+  return paging?.page === page && page < (paging.total_pages ?? page);
+}
 export function readGlobalComixChapters(body: string, address: string): SourceChapter[] {
   const match: RegExpExecArray | null = /^\/v1\/comics\/([1-9]\d{0,9})\/releases\?lang_id=cn&all=true$/.exec(relative(address));
   if (!match) throw new Error('GlobalComix 中文目录地址无效');
@@ -45,7 +113,7 @@ export function readGlobalComixChapters(body: string, address: string): SourceCh
 }
 function publicMediaUrl(address: string, comic: number): string {
   if (address.length > 8192) throw new Error('GlobalComix 图片地址过长');
-  const match: RegExpExecArray | null = /^https:\/\/globalcomix-comics-assets-files-desktop\.nyc3\.cdn\.digitaloceanspaces\.com\/([A-Za-z0-9_./-]+\.(?:jpe?g|png|webp))\?([^#]+)$/.exec(address);
+  const match: RegExpExecArray | null = /^https:\/\/globalcomix-comics-assets-files-(?:mobile|desktop)\.nyc3\.cdn\.digitaloceanspaces\.com\/([A-Za-z0-9_./-]+\.(?:jpe?g|png|webp))\?([^#]+)$/.exec(address);
   if (!match || !match[1].startsWith(`${comic}/`) || match[1].split('/').some((part: string): boolean => part === '.' || part === '..')) {
     throw new Error('GlobalComix 官方图片域名或路径无效');
   }
@@ -66,22 +134,23 @@ function publicMediaUrl(address: string, comic: number): string {
   return address;
 }
 export function readGlobalComixPages(body: string, bookAddress: string, chapterAddress: string, responseAddress: string): string[] {
-  const book: RegExpExecArray | null = /^\/v1\/read\/([a-z0-9][a-z0-9-]{0,180})$/.exec(relative(bookAddress));
+  const book = globalComixSlug(bookAddress);
   const chapter: RegExpExecArray | null = READER.exec(relative(chapterAddress));
-  if (!book || !chapter || responseAddress !== API + relative(chapterAddress)) throw new Error('GlobalComix 阅读地址无效');
+  if (!book || !chapter || responseAddress !== GLOBALCOMIX_ORIGIN + relative(chapterAddress)) throw new Error('GlobalComix 阅读地址无效');
   const response: ReaderResponse = JSON.parse(body) as ReaderResponse;
   const release: Release | undefined = response.payload?.results;
   const pages: Page[] | undefined = release?.page_objects;
   if (!anonymous(response.meta, response.error) || !release || !eligible(release) || release.key !== chapter[1] ||
-    release.comic_slug !== book[1] || release.lang_id !== 'cn' || !validId(release.id) || !validId(release.comic_id) ||
+    release.comic_slug !== book || release.lang_id !== 'cn' || !validId(release.id) || !validId(release.comic_id) ||
     typeof release.page_count !== 'number' || !Number.isSafeInteger(release.page_count) || !Array.isArray(pages) || pages.length === 0 || pages.length > 1000 ||
     release.page_count !== pages.length) throw new Error('GlobalComix 游客无权完整阅读或页数不完整');
   const seen: Set<number> = new Set<number>();
   return pages.map((page: Page, index: number): string => {
-    if (!validId(page.id) || seen.has(page.id as number) || page.release_id !== release.id || page.comic_id !== release.comic_id ||
+    const address = page?.mobile_image_url || page?.desktop_image_url;
+    if (!validId(page?.id) || seen.has(page.id as number) || page.release_id !== release.id || page.comic_id !== release.comic_id ||
       page.lang_id !== 'cn' || page.is_active !== 1 || page.is_page_paid !== false || page.display_paid_access_block !== false ||
-      page.order !== index + 1 || typeof page.desktop_image_url !== 'string') throw new Error('GlobalComix 此页非游客完整免费或顺序无效');
+      page.order !== index + 1 || typeof address !== 'string') throw new Error('GlobalComix 此页非游客完整免费或顺序无效');
     seen.add(page.id as number);
-    return publicMediaUrl(page.desktop_image_url, release.comic_id as number);
+    return publicMediaUrl(address, release.comic_id as number);
   });
 }

@@ -126,16 +126,24 @@ export class BackupCreateRuntime {
     const history: ReadingHistoryItem[] = options.libraryEntries && (options.history || options.readEntries || options.chapters)
       ? await this.repository.listHistory(HISTORY_LIMIT) : [];
     const categories: LibraryCategory[] = options.categories ? await this.repository.listCategories() : [];
+    const categoryLinks = options.libraryEntries && options.categories
+      ? await this.repository.listMangaCategories() : new Map<string, string[]>();
     const sortMeta: Map<string, MangaSortMeta> = options.libraryEntries
       ? await this.repository.listMangaSortMeta() : new Map<string, MangaSortMeta>();
 
     // Upstream exports favourites plus "read entries not in library".
     const readMangaIds: Set<string> = new Set<string>();
     const historyByChapter: Map<string, ReadingHistoryItem> = new Map<string, ReadingHistoryItem>();
+    const historyByManga: Map<string, ReadingHistoryItem[]> = new Map<string, ReadingHistoryItem[]>();
     for (const item of history) {
       readMangaIds.add(item.mangaId);
       const previous = historyByChapter.get(item.chapterId);
       if (previous === undefined || item.readAt > previous.readAt) historyByChapter.set(item.chapterId, item);
+      if (options.history) {
+        const items = historyByManga.get(item.mangaId);
+        if (items) items.push(item);
+        else historyByManga.set(item.mangaId, [item]);
+      }
     }
 
     // Stable category order -> emitted `order` (a sort/linkage key, not identity).
@@ -178,27 +186,37 @@ export class BackupCreateRuntime {
 
       const meta: MangaSortMeta | undefined = sortMeta.get(manga.id);
       const progress: ReaderProgress | undefined = options.chapters ? await this.repository.getProgress(manga.id) : undefined;
+      const mangaHistory: ReadingHistoryItem[] = historyByManga.get(manga.id) ?? [];
 
       // Chapters ------------------------------------------------------------
-      const chapters: ChapterSummary[] = options.chapters ? await this.repository.listChapters(manga.id) : [];
+      const chapters: ChapterSummary[] = options.chapters || mangaHistory.length > 0
+        ? await this.repository.listChapters(manga.id) : [];
       const backupChapters: BackupChapter[] = [];
+      const chapterUrls: Map<string, string> = new Map<string, string>();
       let unparsedChapters: number = 0;
       for (let k: number = 0; k < chapters.length; k++) {
         const local: ChapterSummary = chapters[k];
+        const chapterHistory = historyByChapter.get(local.id);
+        if (!options.chapters && chapterHistory === undefined) continue;
         const chapterUrl: string | undefined = chapterUrlOf(local.id, manga.id);
         if (chapterUrl === undefined) { unparsedChapters++; continue; }
-        const pageIndex = progress?.chapterId === local.id ? progress.pageIndex : historyByChapter.get(local.id)?.pageIndex ?? 0;
+        chapterUrls.set(local.id, chapterUrl);
+        const resume = progress?.chapterId === local.id ? progress : undefined;
+        const pageIndex = resume?.pageIndex ?? chapterHistory?.pageIndex ?? local.lastPageRead ?? 0;
         backupChapters.push({
           url: chapterUrl,
           name: local.name,
-          scanlator: local.scanlator,
-          read: local.read,
-          bookmark: local.bookmark === true,
+          scanlator: options.chapters ? local.scanlator : undefined,
+          read: options.chapters && local.read,
+          bookmark: options.chapters && local.bookmark === true,
           lastPageRead: decimal(pageIndex),
-          dateFetch: local.dateFetch ?? '0',
-          dateUpload: local.dateUpload ?? '0',
+          resumeUpdatedAt: resume ? decimal(options.history && chapterHistory ? resume.updatedAt : 0) : undefined,
+          resumeScrollRatio: resume && resume.scrollRatio > 0 && resume.scrollRatio <= 1 ? resume.scrollRatio : undefined,
+          dateFetch: options.chapters ? local.dateFetch ?? '0' : '0',
+          dateUpload: options.chapters ? local.dateUpload ?? '0' : '0',
           chapterNumber: local.chapterNumber,
-          sourceOrder: '0',
+          sourceOrder: options.chapters && local.sourceOrder !== undefined && Number.isSafeInteger(local.sourceOrder) &&
+            local.sourceOrder >= 0 ? String(local.sourceOrder) : undefined,
           lastModifiedAt: '0',
           version: '0',
           memo: undefined
@@ -211,24 +229,19 @@ export class BackupCreateRuntime {
 
       // History -------------------------------------------------------------
       const backupHistory: BackupHistory[] = [];
-      let unparsedHistory: number = 0;
-      if (options.history) {
-        for (let k: number = 0; k < history.length; k++) {
-          const item: ReadingHistoryItem = history[k];
-          if (item.mangaId !== manga.id) continue;
-          const chapterUrl: string | undefined = chapterUrlOf(item.chapterId, manga.id);
-          if (chapterUrl === undefined) { unparsedHistory++; continue; }
-          backupHistory.push({
-            url: chapterUrl,
-            lastRead: decimal(item.readAt),
-            readDuration: '0'
-          });
-        }
+      for (const item of mangaHistory) {
+        const chapterUrl = chapterUrls.get(item.chapterId);
+        if (chapterUrl === undefined) continue;
+        backupHistory.push({
+          url: chapterUrl,
+          lastRead: decimal(item.readAt),
+          readDuration: '0'
+        });
       }
       historyCount += backupHistory.length;
 
       // Category links ------------------------------------------------------
-      const linkedIds: string[] = options.categories ? await this.repository.listMangaCategoryIds(manga.id) : [];
+      const linkedIds: string[] = categoryLinks.get(manga.id) ?? [];
       const categoryOrders: string[] = [];
       for (let k: number = 0; k < linkedIds.length; k++) {
         const order: string | undefined = orderByCategoryId.get(linkedIds[k]);
@@ -276,17 +289,7 @@ export class BackupCreateRuntime {
       });
     }
 
-    let skippedHistory: number = 0;
-    if (options.history) {
-      for (let i: number = 0; i < history.length; i++) {
-        const item: ReadingHistoryItem = history[i];
-        let included: boolean = false;
-        for (let k: number = 0; k < backupManga.length; k++) {
-          if (`${backupManga[k].source}:${backupManga[k].url}` === item.mangaId) { included = true; break; }
-        }
-        if (!included) skippedHistory++;
-      }
-    }
+    const skippedHistory: number = options.history ? history.length - historyCount : 0;
 
     // Sources ---------------------------------------------------------------
     const backupSources: BackupSource[] = [];
@@ -302,7 +305,7 @@ export class BackupCreateRuntime {
       warnings.push(`${skippedManga} 条书架条目缺少 \`来源:URL\` 格式的本机 ID（无法可靠还原为 Mihon 条目），未导出`);
     }
     if (skippedHistory > 0) {
-      warnings.push(`${skippedHistory} 条阅读历史对应的漫画未被导出，已跳过`);
+      warnings.push(`${skippedHistory} 条阅读历史对应的漫画未被导出或缺少对应章节，已跳过`);
     }
     if (skippedReaderOverrides > 0) {
       warnings.push(`${skippedReaderOverrides} 部漫画的双页阅读设置无法对应 Mihon 阅读模式，未导出`);
@@ -314,6 +317,9 @@ export class BackupCreateRuntime {
     // array is empty. An all-default Backup encodes to 0 bytes, which our own
     // decodeBackup rejects (< 2 bytes) — so don't even offer to write it.
     if (backupManga.length === 0 && backupCategories.length === 0) {
+      if (skippedManga > 0) {
+        throw new Error(`${skippedManga} 部漫画缺少可还原的图源地址，无法生成 Mihon 备份。本地导入的漫画请另存原文件。`);
+      }
       throw new Error('本机没有可导出的书架条目（收藏或含阅读历史的漫画）');
     }
 
@@ -324,6 +330,8 @@ export class BackupCreateRuntime {
       preferences: 0,
       sourcePreferences: 0,
       extensionStores: [],
+      explicitChapterSourceOrder: true,
+      historyChaptersOnly: options.history && !options.chapters,
       unknownFields: [],
       warnings: []
     };

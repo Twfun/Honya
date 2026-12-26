@@ -1,6 +1,6 @@
 import { SourceChapter } from '../SourceAdapterContracts';
 
-const ORIGIN: string = 'https://xcomic.me';
+export const XCOMIC_ORIGIN: string = 'https://xcomic.me';
 const ID: RegExp = /^[a-z0-9]{2,20}$/;
 const MAX_EDITIONS: number = 64;
 const MAX_PAGES: number = 20;
@@ -38,14 +38,13 @@ function hasErrors(errors: Object[] | undefined): boolean {
 }
 
 function requestUrl(query: string, variables: IdVariables | ChapterVariables): string {
-  return `${ORIGIN}/query/?query=${encodeURIComponent(query)}&variables=${encodeURIComponent(JSON.stringify(variables))}`;
+  return `${XCOMIC_ORIGIN}/query/?query=${encodeURIComponent(query)}&variables=${encodeURIComponent(JSON.stringify(variables))}`;
 }
 
-function titleId(remoteId: string): string {
-  const path: string = remoteId.startsWith(ORIGIN + '/') ? remoteId.substring(ORIGIN.length) : remoteId;
+export function xComicWorkId(remoteId: string): string {
+  const path: string = remoteId.startsWith(XCOMIC_ORIGIN + '/') ? remoteId.substring(XCOMIC_ORIGIN.length) : remoteId;
   const match: RegExpExecArray | null = /^\/title\/([a-z0-9]{2,20})\/?$/.exec(path);
-  if (!match) throw new Error('XCOMIC 公开作品地址无效');
-  return match[1];
+  return match?.[1] ?? '';
 }
 
 function languageCode(language: string): string {
@@ -58,7 +57,8 @@ function languageCode(language: string): string {
 
 async function editions(remoteId: string, language: string, fetch: XComicFetch, onlyEdition: string = ''): Promise<EditionNode[]> {
   const expected: string = languageCode(language);
-  const id: string = titleId(remoteId);
+  const id: string = xComicWorkId(remoteId);
+  if (!id) throw new Error('XCOMIC 公开作品地址无效');
   const variables: IdVariables = { id };
   const body: TitleResponse = JSON.parse(await fetch(requestUrl(TITLE_QUERY, variables))) as TitleResponse;
   const node: TitleNode | undefined = body.data?.get_title_titleNode;
@@ -133,7 +133,7 @@ async function readEditionChapters(sources: EditionNode[], fetch: XComicFetch): 
           !Number.isFinite(chapter.chaNum)) throw new Error('XCOMIC 公开章节元数据无效');
         const name: string = chapter.title ? `${chapter.dname} ${chapter.title}` : chapter.dname;
         chapters.push({ remoteId: `/source/${editionId}/chapter/${item.id}`, name: `${name} [${label}]`,
-          chapterNumber: chapter.chaNum, url: `${ORIGIN}/chapter/${item.id}`, dateUploaded: chapter.datePublic,
+          chapterNumber: chapter.chaNum, url: `${XCOMIC_ORIGIN}/chapter/${item.id}`, dateUploaded: chapter.datePublic,
           scanlator: `${data.translatedLanguage} · ${label} [${editionId}]` });
       }
       if (next === 0) {
@@ -168,6 +168,6 @@ export async function readXComicPages(remoteId: string, chapterRemoteId: string,
     if (typeof item !== 'string' || item.split('/').some((part: string): boolean => part === '.' || part === '..') || !/^(?:https:\/\/i\d{2}\.img0[0-2]\.org)?\/_f\/[a-zA-Z0-9_./-]+\.(?:webp|jpe?g|png|avif)$/.test(item)) {
       throw new Error('XCOMIC 图片地址无效');
     }
-    return item.startsWith('/') ? ORIGIN + item : item;
+    return item.startsWith('/') ? XCOMIC_ORIGIN + item : item;
   });
 }

@@ -73,6 +73,7 @@ function readZipEntries(bytes: Uint8Array): ZipEntry[] {
 }
 
 const MAX_EPUB_XML_BYTES: number = 256 * 1024;
+const EPUB_XML_ENTITIES = new Map<string, string>([['amp', '&'], ['lt', '<'], ['gt', '>'], ['apos', "'"], ['quot', '"']]);
 
 interface EpubTag {
   readonly name: string;
@@ -95,9 +96,9 @@ export function parseEpub(bytes: Uint8Array): CbzPage[] {
     total += entry.size;
     return unpackZipEntry(bytes, entry);
   };
-  const xml = (name: string): EpubTag[] => {
+  const xml = (name: string, allowHtmlDoctype: boolean = false): EpubTag[] => {
     const data: Uint8Array = read(name, MAX_EPUB_XML_BYTES);
-    return epubTags(decodeEntryName(data, 0, data.length, true).replace(/^\uFEFF/, ''));
+    return epubTags(decodeEntryName(data, 0, data.length, true).replace(/^\uFEFF/, ''), allowHtmlDoctype);
   };
   const media: Uint8Array = read('mimetype', 20);
   if (decodeEntryName(media, 0, media.length, true) !== 'application/epub+zip') throw new Error('EPUB 文件类型无效');
@@ -128,7 +129,7 @@ export function parseEpub(bytes: Uint8Array): CbzPage[] {
     if (!item || pages.length >= MAX_PAGES) throw new Error('EPUB 阅读顺序无效或页数超过上限');
     let path: string = epubPath(packagePath, item.attributes.get('href') ?? '');
     if (item.attributes.get('media-type') === 'application/xhtml+xml') {
-      const wrapper: EpubTag[] = xml(path);
+      const wrapper: EpubTag[] = xml(path, true);
       const images: EpubTag[] = wrapper.filter((tag: EpubTag): boolean => tag.name === 'img');
       if (wrapper[0]?.name !== 'html' || images.length !== 1 || !images[0].inBody || images[0].attributes.has('srcset') ||
         wrapper.some((tag: EpubTag): boolean =>
@@ -148,7 +149,7 @@ export function parseEpub(bytes: Uint8Array): CbzPage[] {
 }
 
 function epubPath(document: string, href: string): string {
-  if (href.length === 0 || href.length > MAX_NAME_BYTES || /[\\:?#\x00-\x20\x7f&]/.test(href)) {
+  if (href.length === 0 || href.length > MAX_NAME_BYTES || /[\\:?#\x00-\x20\x7f]/.test(href)) {
     throw new Error('EPUB 包含无效资源路径');
   }
   const parts: string[] = document.length > 0 ? document.split('/').slice(0, -1) : [];
@@ -168,10 +169,26 @@ function epubPath(document: string, href: string): string {
   return path;
 }
 
-function epubTags(xml: string): EpubTag[] {
+function decodeEpubXmlReferences(value: string): string {
+  return value.replace(/&(#x[0-9a-fA-F]+|#[0-9]+|amp|lt|gt|apos|quot);|&/g,
+    (_: string, reference?: string): string => {
+      if (!reference) throw new Error('EPUB XML 字符引用无效');
+      const entity = EPUB_XML_ENTITIES.get(reference);
+      if (entity !== undefined) return entity;
+      const hex = reference.startsWith('#x');
+      const code = Number.parseInt(reference.substring(hex ? 2 : 1), hex ? 16 : 10);
+      if (code === 9 || code === 10 || code === 13 || (code >= 0x20 && code <= 0xd7ff) ||
+        (code >= 0xe000 && code <= 0xfffd) || (code >= 0x10000 && code <= 0x10ffff)) {
+        return String.fromCodePoint(code);
+      }
+      throw new Error('EPUB XML 字符引用无效');
+    });
+}
+
+function epubTags(xml: string, allowHtmlDoctype: boolean): EpubTag[] {
   const tags: EpubTag[] = [];
   const stack: string[] = [];
-  const token: RegExp = /<!--[\s\S]*?-->|<\?xml\s[^?]*\?>|<\/?[\w:-]+(?:\s+[\w:.-]+\s*=\s*(?:"[^"<]*"|'[^'<]*'))*\s*\/?>|[^<]+/gy;
+  const token: RegExp = /<!--[\s\S]*?-->|<\?xml\s[^?]*\?>|<!DOCTYPE\s+html\s*>|<\/?[\w:-]+(?:\s+[\w:.-]+\s*=\s*(?:"[^"<]*"|'[^'<]*'))*\s*\/?>|[^<]+/gy;
   const attribute: RegExp = /\s+([\w:.-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
   let cursor: number = 0;
   while (cursor < xml.length) {
@@ -180,9 +197,15 @@ function epubTags(xml: string): EpubTag[] {
     cursor = token.lastIndex;
     const value: string = match[0];
     if (value.startsWith('<!--') || value.startsWith('<?xml')) continue;
+    if (value.startsWith('<!DOCTYPE')) {
+      if (!allowHtmlDoctype || tags.length > 0) throw new Error('EPUB XML 文档类型声明无效');
+      allowHtmlDoctype = false;
+      continue;
+    }
     if (!value.startsWith('<')) {
       if (stack.length === 0 && value.trim().length > 0) throw new Error('EPUB XML 含有意外内容');
-      if (tags[0]?.name === 'html' && stack.some((name: string): boolean => name.split(':').pop() === 'body') && value.trim().length > 0) {
+      if (tags[0]?.name === 'html' && stack.some((name: string): boolean => name.split(':').pop() === 'body') &&
+        decodeEpubXmlReferences(value).trim().length > 0) {
         throw new Error('EPUB 漫画页包含正文文字');
       }
       continue;
@@ -198,7 +221,7 @@ function epubTags(xml: string): EpubTag[] {
     let pair: RegExpExecArray | null;
     while ((pair = attribute.exec(value)) !== null) {
       if (attributes.has(pair[1]) || pair[1] === 'xml:base') throw new Error('EPUB XML 属性无效');
-      attributes.set(pair[1], pair[2] ?? pair[3]);
+      attributes.set(pair[1], decodeEpubXmlReferences(pair[2] ?? pair[3]));
     }
     const parent: string = stack[stack.length - 1] ?? '';
     tags.push({ name: rawName.split(':').pop() ?? '', parent: parent.split(':').pop() ?? '',

@@ -39,6 +39,31 @@ export interface LegadoRulePolicy {
   readonly timeoutMs: number;
 }
 
+const ALLOWED_HOST_PATTERN: RegExp = /^(?:\*\.)?[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
+const MAX_ALLOWED_HOSTS: number = 12;
+
+export function readAllowedHosts(value: Object | undefined): string[] | undefined {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value)) throw new Error('图源规则 allowedHosts 必须是字符串数组');
+  const hosts: string[] = [];
+  for (const entry of value as Object[]) {
+    if (typeof entry !== 'string' || !entry.trim()) continue;
+    const host = entry.trim().toLowerCase();
+    if (!ALLOWED_HOST_PATTERN.test(host) || host.endsWith('.local')) {
+      throw new Error('图源规则 allowedHosts 包含无效域名');
+    }
+    const withoutWildcard = host.startsWith('*.') ? host.substring(2) : host;
+    if (/^\d+(?:\.\d+)+$/.test(withoutWildcard)) {
+      throw new Error('图源规则 allowedHosts 不支持 IP 地址');
+    }
+    hosts.push(host);
+    if (hosts.length > MAX_ALLOWED_HOSTS) {
+      throw new Error(`图源规则 allowedHosts 最多支持 ${MAX_ALLOWED_HOSTS} 个域名`);
+    }
+  }
+  return hosts.length > 0 ? hosts : undefined;
+}
+
 export function legadoRuleOf(rules: Record<string, string> | undefined, keys: string[]): string {
   if (!rules) return '';
   for (const key of keys) {

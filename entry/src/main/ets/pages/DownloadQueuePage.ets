@@ -2,11 +2,11 @@ import { EmptyStateFace } from './components/EmptyStateFace';
 import { showPageAlert, sheetCloseIcon } from './components/PageDialogs';
 import { SHEET_RESIZE_MOTION } from './components/PageMotion';
 import { LengthMetrics } from '@kit.ArkUI';
-import { DownloadState, DownloadTask } from '../core/domain/Models';
+import { DownloadTask } from '../core/domain/Models';
 import { LibraryRepository } from '../core/library/LibraryRepository';
 import { libraryRuntime } from '../core/data/LibraryRuntime';
-import { downloadRuntime, WAITING_FOR_DOWNLOAD_NETWORK } from '../core/reader/DownloadRuntime';
-import { moveDownloadSeries } from '../core/reader/DownloadPolicy';
+import { downloadRuntime } from '../core/reader/DownloadRuntime';
+import { chapterDownloadPercent, downloadTaskStatusText, moveDownloadSeries } from '../core/reader/DownloadPolicy';
 
 interface DownloadQueueSection {
   id: string;
@@ -21,16 +21,20 @@ const QUEUE_ROW_HEIGHT: number = 120;
 export struct DownloadQueuePage {
   @Link open: boolean;
   @StorageProp('appBottomInset') private bottomInset: number = 0;
+  @StorageProp('appThemePrimary') private themePrimary: string = '#6750A4';
+  @StorageProp('appThemeError') private themeError: string = '#AD241D';
   @StorageProp('appThemePrimaryContainer') private actionBg: string = '#EADDFF';
   @StorageProp('appThemeCardBg') private themeCardBg: string = '#F3EDF7';
   @StorageProp('appThemeText') private themeText: string = '#1D1B20';
   @StorageProp('appThemeSubtext') private themeSubtext: string = '#49454F';
+  @StorageProp('downloadWaitingForWifi') private waitingForWifi: boolean = false;
   @State private queueLoaded: boolean = false;
   @State private queueReadFailed: boolean = false;
   private refreshRequest: number = 0;
   private appliedRefresh: number = 0;
   @State private tasks: DownloadTask[] = [];
-  @State private waitingForWifi: boolean = false;
+  @StorageProp('downloadWaitingForStorage') private waitingForStorage: boolean = false;
+  @StorageProp('downloadProgressTasks') @Watch('onTasksChanged') private progressTasks: DownloadTask[] = [];
   @State private changingQueue: boolean = false;
   @State private queueNotice: string = '';
   @State private draggedKey: string = '';
@@ -47,35 +51,46 @@ export struct DownloadQueuePage {
   private listHeight: number = 0;
   private readonly queueScroller: Scroller = new Scroller();
   private readonly repository: LibraryRepository = libraryRuntime.getRepository();
-  private refreshTimer?: number;
+  private pendingSnapshot: boolean = false;
 
   aboutToAppear(): void {
     this.refresh();
-    this.refreshTimer = setInterval(() => this.refresh(), 1000);
   }
 
   aboutToDisappear(): void {
-    if (this.refreshTimer !== undefined) clearInterval(this.refreshTimer);
+    this.pendingSnapshot = false;
     this.appliedRefresh = ++this.refreshRequest;
     this.resetDrag();
   }
 
+  private onTasksChanged(): void {
+    if (this.draggedKey !== '') {
+      this.pendingSnapshot = true;
+      return;
+    }
+    this.appliedRefresh = ++this.refreshRequest;
+    this.applyTasks(this.progressTasks);
+  }
+
+  private applyTasks(items: DownloadTask[]): void {
+    if (!this.queueLoaded || this.queueReadFailed || items.length !== this.tasks.length) {
+      this.getUIContext().animateTo(SHEET_RESIZE_MOTION, () => {
+        this.tasks = items;
+        this.queueLoaded = true;
+        this.queueReadFailed = false;
+      });
+    } else {
+      this.tasks = items;
+    }
+  }
+
   private refresh(): void {
     if (this.draggedKey !== '') return;
-    this.waitingForWifi = downloadRuntime.waitingForNetwork();
     const request = ++this.refreshRequest;
     this.repository.listDownloadTasks().then((items: DownloadTask[]) => {
       if (request <= this.appliedRefresh || this.draggedKey !== '') return;
       this.appliedRefresh = request;
-      if (!this.queueLoaded || this.queueReadFailed || items.length !== this.tasks.length) {
-        this.getUIContext().animateTo(SHEET_RESIZE_MOTION, () => {
-          this.tasks = items;
-          this.queueLoaded = true;
-          this.queueReadFailed = false;
-        });
-      } else {
-        this.tasks = items;
-      }
+      this.applyTasks(items);
     }).catch(() => {
       if (request <= this.appliedRefresh) return;
       this.appliedRefresh = request;
@@ -265,6 +280,10 @@ export struct DownloadQueuePage {
     this.dragTimer = undefined;
     this.draggedKey = '';
     this.dragOffset = 0;
+    if (this.pendingSnapshot) {
+      this.pendingSnapshot = false;
+      this.refresh();
+    }
   }
 
   private updateDragOffset(): void {
@@ -321,7 +340,7 @@ export struct DownloadQueuePage {
   private dragHandle(sourceId: string, key: string, taskId?: string) {
     Stack() {
       Image($r('app.media.download_queue_drag')).width(24).height(24)
-        .fillColor('#49454F').accessibilityLevel('no')
+        .fillColor(this.themeSubtext).accessibilityLevel('no')
     }
       .width(48).height(48)
       .accessibilityText(taskId === undefined ? '拖动来源' : '拖动章节')
@@ -334,35 +353,38 @@ export struct DownloadQueuePage {
       if (this.sections().length > 1) {
         this.dragHandle(section.id, 'source:' + section.id)
       }
-      Text(`${section.name} (${this.sectionTasks(section.id).length})`).fontSize(14).fontWeight(FontWeight.Medium).fontColor('#6750A4').layoutWeight(1)
+      Text(`${section.name} (${this.sectionTasks(section.id).length})`).fontSize(14).fontWeight(FontWeight.Medium).fontColor(this.themePrimary).layoutWeight(1)
         .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
     }
     .height(QUEUE_HEADER_HEIGHT).width('100%').padding({ left: 16, right: 8 })
-    .backgroundColor('#F3EDF7')
+    .backgroundColor(this.themeCardBg)
     .translate({ y: this.draggedKey === 'source:' + section.id ? this.dragOffset : 0 })
     .zIndex(this.draggedKey === 'source:' + section.id ? 1 : 0)
   }
 
-  private statusText(state: DownloadState): string {
-    if (state === 'queued') return this.waitingForWifi ? '等待 Wi-Fi' : '排队中';
-    if (state === 'running') return '下载中';
-    if (state === 'paused') return '已暂停';
-    if (state === 'completed') return '已完成';
-    if (state === 'failed') return '失败';
-    return '已取消';
-  }
-
   private clearCompleted(): void {
-    this.repository.clearCompletedDownloads().then(() => this.refresh());
+    this.queueNotice = '';
+    this.repository.clearCompletedDownloads().then(() => {
+      downloadRuntime.refreshBookDownloadProgress();
+      this.refresh();
+    }).catch(() => {
+      this.queueNotice = '清理已完成任务失败，请稍后重试';
+    });
   }
 
-  private changeState(task: DownloadTask, state: DownloadState): void {
-    if (state === 'cancelled') {
-      downloadRuntime.cancelTask(task).then(() => this.refresh());
-    } else if (state === 'queued') {
-      downloadRuntime.resumeTask(task).then(() => this.refresh());
-    } else {
-      downloadRuntime.pauseTask(task).then(() => this.refresh());
+  private async changeState(task: DownloadTask, state: 'cancelled' | 'queued' | 'paused'): Promise<void> {
+    if (this.changingQueue) return;
+    this.changingQueue = true;
+    this.queueNotice = '';
+    try {
+      if (state === 'cancelled') await downloadRuntime.cancelTask(task);
+      else if (state === 'queued') await downloadRuntime.resumeTask(task);
+      else await downloadRuntime.pauseTask(task);
+    } catch (error) {
+      this.queueNotice = error instanceof Error ? error.message : String(error);
+    } finally {
+      this.refresh();
+      this.changingQueue = false;
     }
   }
 
@@ -412,7 +434,7 @@ export struct DownloadQueuePage {
             .bindMenu(this.queueMenu)
         }
         Button({ type: ButtonType.Circle }) {
-          sheetCloseIcon(this.themeText, this.themeCardBg)
+          sheetCloseIcon(() => this.themeText, () => this.themeCardBg)
         }.width(44).height(44).padding(0).backgroundColor(Color.Transparent)
           .accessibilityText('关闭下载队列').onClick(() => this.open = false)
       }
@@ -420,14 +442,17 @@ export struct DownloadQueuePage {
 
       if (this.queueLoaded && this.queueReadFailed) {
         Row({ space: 12 }) {
-          Text('无法刷新下载队列').fontSize(13).fontColor('#B3261E').layoutWeight(1)
+          Text('无法刷新下载队列').fontSize(13).fontColor(this.themeError).layoutWeight(1)
           Button('重试').onClick(() => this.refresh())
         }.width('100%').padding({ left: 16, right: 16, top: 4, bottom: 4 })
+      } else if (this.queueLoaded && this.waitingForStorage) {
+        Text('等待恢复下载队列').fontSize(13).fontColor(this.themeText)
+          .width('100%').padding({ left: 16, right: 16, top: 4, bottom: 4 })
       }
       if (!this.queueLoaded) {
         Column({ space: 12 }) {
           if (this.queueReadFailed) {
-            Text('无法读取下载队列').fontSize(14).fontColor('#B3261E')
+            Text('无法读取下载队列').fontSize(14).fontColor(this.themeError)
             Button('重试').onClick(() => this.refresh())
           } else {
             LoadingProgress().width(40).height(40).accessibilityText('正在读取下载队列')
@@ -438,7 +463,7 @@ export struct DownloadQueuePage {
         Scroll() {
           Column({ space: 8 }) {
             EmptyStateFace()
-            Text('无下载任务').fontSize(14).fontColor('#49454F').textAlign(TextAlign.Center)
+            Text('无下载任务').fontSize(14).fontColor(this.themeSubtext).textAlign(TextAlign.Center)
           }
           .width('100%')
           .padding({ left: 24, right: 24, top: 16, bottom: 24 + this.bottomInset })
@@ -466,7 +491,7 @@ export struct DownloadQueuePage {
         .width('100%')
         .padding({ left: 16, top: 12, right: 16 })
         if (this.queueNotice) {
-          Text(this.queueNotice).fontSize(13).fontColor('#B3261E').padding(8)
+          Text(this.queueNotice).fontSize(13).fontColor(this.themeError).padding(8)
         }
         List({ scroller: this.queueScroller }) {
           ForEach(this.sections(), (section: DownloadQueueSection) => {
@@ -483,22 +508,21 @@ export struct DownloadQueuePage {
                           Row({ space: 8 }) {
                             Text(task.mangaTitle).fontSize(16).fontWeight(FontWeight.Medium).maxLines(1)
                               .textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
-                            if (task.totalPages > 0) {
-                              Text(`${task.completedPages}/${task.totalPages}`).fontSize(12).fontColor('#49454F')
-                                .accessibilityText(`已下载 ${task.completedPages} 页，共 ${task.totalPages} 页`)
-                            }
+                            Text(`${chapterDownloadPercent(task)}%`).fontSize(12).fontColor(this.themeSubtext)
+                              .accessibilityText(task.totalPages > 0 ?
+                                `下载进度 ${chapterDownloadPercent(task)}%，已下载 ${task.completedPages} 页，共 ${task.totalPages} 页` :
+                                `下载进度 ${chapterDownloadPercent(task)}%`)
                           }
                           .width('100%')
-                          Text(task.chapterName).fontSize(12).fontColor('#6B7280').margin({ top: 2 }).maxLines(1)
+                          Text(task.chapterName).fontSize(12).fontColor(this.themeSubtext).margin({ top: 2 }).maxLines(1)
                             .textOverflow({ overflow: TextOverflow.Ellipsis })
-                          Progress({ value: Math.max(0, Math.min(task.completedPages, task.totalPages)),
-                            total: Math.max(task.totalPages, 1), type: ProgressType.Linear })
+                          Progress({ value: chapterDownloadPercent(task), total: 100, type: ProgressType.Linear })
                             .width('100%')
                             .margin({ top: 8, bottom: 4 })
                         }
                         .layoutWeight(1).alignItems(HorizontalAlign.Start)
                         Button({ type: ButtonType.Circle }) {
-                          SymbolGlyph($r('sys.symbol.more')).fontSize(24).fontColor(['#49454F'])
+                          SymbolGlyph($r('sys.symbol.more')).fontSize(24).fontColor([this.themeSubtext])
                             .accessibilityLevel('no')
                         }
                           .width(48).height(48).padding(0).backgroundColor(Color.Transparent)
@@ -507,12 +531,11 @@ export struct DownloadQueuePage {
                       }
                       .width('100%')
                       if (task.state === 'failed' && task.error) {
-                        Text(task.error).fontSize(13).fontColor('#B3261E').width('100%').maxLines(1)
+                        Text(task.error).fontSize(13).fontColor(this.themeError).width('100%').maxLines(1)
                           .textOverflow({ overflow: TextOverflow.Ellipsis }).accessibilityText(task.error)
                       }
                       Row() {
-                        Text(task.state === 'queued' && task.error === WAITING_FOR_DOWNLOAD_NETWORK
-                          ? WAITING_FOR_DOWNLOAD_NETWORK : this.statusText(task.state)).fontSize(13).fontColor('#6750A4')
+                        Text(downloadTaskStatusText(task, this.waitingForWifi)).fontSize(13).fontColor(this.themePrimary)
                           .layoutWeight(1).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
                         if (task.state === 'running' || task.state === 'queued') {
                           Button('暂停').fontSize(12).enabled(!this.changingQueue).onClick(() => this.changeState(task, 'paused'))
