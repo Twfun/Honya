@@ -12,7 +12,10 @@ import { getSourceUserAgent, HopResponse, httpResponseHeader, IncompleteHttpTran
   RequestCancellation, requestCancellableHop, resolveHttpRedirect, retryAfterMilliseconds } from '../source/rules/LegadoHttp';
 import { isLegacyMangaDexImage, isMangaDexPage, MANGADEX_USER_AGENT, mangaDexImageAddress, mangaDexReportPauseStatus,
   reportMangaDexImage, requireMangaDexConsent, reserveMangaDexReport } from '../source/rules/MangaDexPublic';
+import { MANGABZ_PAGE, mangabzPageReferer, resolveMangabzPage } from '../source/rules/MangabzPublic';
+import { resolveUtifaPage, UTIFA_MEDIA_ORIGIN, UTIFA_ORIGIN, UTIFA_PAGE } from '../source/rules/UtifaPublic';
 import { DBM_CN_ORIGIN, DBM_CN_PAGE, resolveDbmCnImage } from '../source/rules/DbMultiverseCnPublic';
+import { DB_NEW_HOPE_ORIGIN, DB_NEW_HOPE_PAGE, resolveDbNewHopePage } from '../source/rules/DbNewHopePublic';
 import { resolveTerraPage, TERRA_HISTORICUS_ORIGIN, TERRA_HISTORICUS_PAGE } from '../source/rules/TerraHistoricusPublic';
 
 const MAX_IMAGE_RESPONSE_BYTES: number = 5 * 1024 * 1024;
@@ -190,7 +193,8 @@ export class Api26ImageCache implements ImageSourceResolver {
         const interruptedTransfer = error instanceof IncompleteHttpTransferError && attempt === 0;
         if (this.readerSessionClosed || rejected || error instanceof UnsupportedAvifError || isMangaDexPage(page.url) ||
           isLegacyMangaDexImage(page.url) ||
-          page.url.startsWith(DBM_CN_PAGE) || page.url.startsWith(TERRA_HISTORICUS_PAGE) ||
+          page.url.startsWith(UTIFA_PAGE) || page.url.startsWith(MANGABZ_PAGE) ||
+          page.url.startsWith(DB_NEW_HOPE_PAGE) || page.url.startsWith(DBM_CN_PAGE) || page.url.startsWith(TERRA_HISTORICUS_PAGE) ||
           attempt >= this.maxRetries || (continueDownload && !transient && !interruptedTransfer)) {
           throw error instanceof Error ? error : new Error(String(error));
         }
@@ -363,10 +367,33 @@ export class Api26ImageCache implements ImageSourceResolver {
       }
     }
     if (isLegacyMangaDexImage(page.url)) throw new Error('请刷新本章 MangaDex 图片地址');
+    if (page.url.startsWith(DB_NEW_HOPE_PAGE)) {
+      const address = await resolveDbNewHopePage(page.url, cancellation);
+      return this.fetchImage(address, { 'Referer': DB_NEW_HOPE_ORIGIN + '/', 'User-Agent': getSourceUserAgent() },
+        cancellation, false, DB_NEW_HOPE_ORIGIN);
+    }
     if (page.url.startsWith(DBM_CN_PAGE)) {
       const address = await resolveDbmCnImage(page.url, cancellation);
       return this.fetchImage(address, { 'Referer': DBM_CN_ORIGIN + '/', 'User-Agent': getSourceUserAgent() },
         cancellation, false);
+    }
+    if (page.url.startsWith(UTIFA_PAGE) || page.url.startsWith(MANGABZ_PAGE)) {
+      const utifa = page.url.startsWith(UTIFA_PAGE);
+      const referer = utifa ? UTIFA_ORIGIN + '/' : mangabzPageReferer(page.url);
+      const headers: Record<string, string> = { 'Referer': referer, 'User-Agent': getSourceUserAgent() };
+      const resolve = (staleUrl?: string): Promise<string> => utifa ?
+        resolveUtifaPage(page.url, cancellation, staleUrl) : resolveMangabzPage(page.url, cancellation, staleUrl);
+      const address = await resolve();
+      const mediaOrigin = utifa ? UTIFA_MEDIA_ORIGIN : undefined;
+      try {
+        return await this.fetchImage(address, headers, cancellation, false, mediaOrigin);
+      } catch (error) {
+        cancellation.throwIfCancelled();
+        if (!(error instanceof ImageHttpError) || error.status !== 403) {
+          throw error instanceof Error ? error : new Error(String(error));
+        }
+        return this.fetchImage(await resolve(address), headers, cancellation, false, mediaOrigin);
+      }
     }
     if (page.url.startsWith(TERRA_HISTORICUS_PAGE)) {
       const headers: Record<string, string> = { 'Referer': TERRA_HISTORICUS_ORIGIN + '/', 'User-Agent': getSourceUserAgent() };
@@ -387,11 +414,14 @@ export class Api26ImageCache implements ImageSourceResolver {
     }
     const userAgent = Object.keys(headers).find((name: string) => name.toLowerCase() === 'user-agent') ?? 'User-Agent';
     if (!headers[userAgent]?.trim()) headers[userAgent] = getSourceUserAgent();
-    return this.fetchImage(page.url, headers, cancellation, false);
+    const address = headers['Referer'] === 'https://www.woimh.com/' &&
+      /^http:\/\/tu\.petatt\.cn\/book\/\d+\/\d+\/[\w-]+\.(?:jpe?g|webp|png)(?:\/\d+)?$/i.test(page.url)
+      ? page.url.replace(/^http:/i, 'https:') : page.url;
+    return this.fetchImage(address, headers, cancellation, false);
   }
 
   private async fetchImage(url: string, headers: Record<string, string>, cancellation: RequestCancellation,
-    mangaDex: boolean): Promise<ArrayBuffer> {
+    mangaDex: boolean, mediaOrigin?: string): Promise<ArrayBuffer> {
     let started = mangaDex ? systemDateTime.getUptime(systemDateTime.TimeType.STARTUP) : 0;
     let duration: number | undefined;
     let response: HopResponse | undefined;
@@ -416,7 +446,11 @@ export class Api26ImageCache implements ImageSourceResolver {
         const location = httpResponseHeader(response, 'location');
         const upload = mangaDex ? null : WORDPRESS_FILE.exec(url);
         const referer = Object.keys(headers).find((key: string): boolean => key.toLowerCase() === 'referer');
-        if (upload && referer && originOf(headers[referer]) === MANHUA_PLUS_ORIGIN &&
+        if (mediaOrigin) {
+          const next = resolveHttpRedirect(url, location, (origin: string): boolean => origin === mediaOrigin);
+          if (originOf(next) !== originOf(url)) headers = { 'User-Agent': getSourceUserAgent() };
+          url = next;
+        } else if (upload && referer && originOf(headers[referer]) === MANHUA_PLUS_ORIGIN &&
           location === `https://${upload[1]}.wordpress.com/wp-content/uploads${upload[2]}`) {
           url = location;
           headers = { 'User-Agent': getSourceUserAgent(), 'Referer': `${MANHUA_PLUS_ORIGIN}/` };

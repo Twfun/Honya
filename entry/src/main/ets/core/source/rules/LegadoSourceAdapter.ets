@@ -2,6 +2,25 @@ import { PageDescriptor } from '../../domain/Models';
 import { LegadoComicSource, legadoRuleOf } from '../../extension/LegadoRuleContracts';
 import { SourceAdapter, SourceCapability, SourceChapter, SourceExploreCategory, SourceMangaDetails, SourceMangaPage, SourceMangaResult } from '../SourceAdapterContracts';
 import { HtmlDocument, HtmlNode, parseHtml } from './HtmlDocument';
+import { DB_NEW_HOPE_CHAPTER, DB_NEW_HOPE_ORIGIN, dbNewHopePages } from './DbNewHopePublic';
+import { MANHUAWU_ORIGIN, readManhuawuPages } from './ManhuawuPublic';
+import { DM5_ORIGIN, readDm5Pages, readDm5WorkLink } from './Dm5Public';
+import { MANBEN_ORIGIN, readManbenPages } from './ManbenPublic';
+import { MH160_ORIGIN, readMh160Pages } from './Mh160Public';
+import { readTwicomiAuthorChapters, readTwicomiAuthorPages } from './TwicomiAuthors';
+import { CUBARI_ORIGIN, cubariSeriesPath, readCubariChapters, readCubariDetails, readCubariPages } from './CubariPublic';
+import { DING_ORIGIN, dingDirectoryPath, readDingChapters, readDingPages } from './DingManhuaPublic';
+import { INDIAN_ORIGIN, indianWebPath, readIndianChapters, readIndianPages } from './IndianMangaPublic';
+import { SUKI_ORIGIN, readSukiPages, sukiRequest } from './ProjectSukiPublic';
+import { DRAFT_ORIGIN, draftFirstPage, readDraftPages } from './MangaDraftPublic';
+import { COMICABC_ORIGIN, COMICABC_READER, readComicAbcChapters, readComicAbcPages } from './ComicAbcPublic';
+import { CopymangaPublicClient } from './CopymangaPublic';
+import { GUOMAN_ORIGIN, guomanAddress, readGuomanChapters, readGuomanPages } from './Guoman8Public';
+import { RELA_ORIGIN, relaAddress, readRelaChapters, readRelaPages } from './RelaManhuaPublic';
+import { DOUDOU_ORIGIN, readDouDouCatalogue, readDouDouDetails, readDouDouChapters, readDouDouPages } from './DouDouDoujinPublic';
+import { UTIFA_ORIGIN, utifaLookup, utifaHasMore, readUtifaChapters, readUtifaPages } from './UtifaPublic';
+import { RENTA_ORIGIN, isRentaSampleTemplate, readRentaSamples, rentaSampleAddress } from './RentaPublic';
+import { MANGABZ_ORIGIN, readMangabzPages } from './MangabzPublic';
 import { readComicFuryChapters, readComicFuryPages, readComicFuryProfile, validatedComicFuryPage } from './ComicFuryPublic';
 import { evaluateJsonValue, parseJsonBody, selectJsonValues } from './JsonPathLite';
 import { KUAIKAN_ORIGIN, KuaikanChapter, kuaikanChapterId, kuaikanTopicId, readKuaikanChapters, readKuaikanPages }
@@ -35,9 +54,6 @@ const MAX_PAGINATION_DOCUMENTS = 20;
 const MAX_WEBTOON_TOC_DOCUMENTS = 100;
 const MAX_PAGINATED_CONTENT_IMAGES = 1000;
 const MAX_MANGABALL_DIRECTORY_BYTES = 10 * 1024 * 1024;
-const DB_NEW_HOPE_ORIGIN = 'https://dbnewhope.com';
-const DB_NEW_HOPE_CHAPTER = /^https:\/\/dbnewhope\.com\/(?:english|francais|espanol)\/[1-9]\d*\/01\.php$/;
-const MAX_DB_NEW_HOPE_PAGES = 80;
 const ITILY_ORIGIN = 'https://ithinkilikeyou.net';
 const ITILY_CHAPTER_TITLE = '@itily-chapter-title';
 const INLINE_REQUEST_OPTIONS = /(?:,|%2c)(?:\s|%20)*(?:\{|%7b)/i;
@@ -135,6 +151,9 @@ export class LegadoSourceAdapter implements SourceAdapter {
   }
 
   rebaseFormerDocument(address: string): string {
+    if (address.startsWith('https://re-reader.myrenta.com/') && originOf(this.baseUrl()) === RENTA_ORIGIN) {
+      return rentaSampleAddress(address);
+    }
     if (this.formerOrigins.length === 0) return address;
     const currentOrigin = originOf(this.baseUrl());
     let oldAddress = address;
@@ -170,9 +189,30 @@ export class LegadoSourceAdapter implements SourceAdapter {
     return this.withCurrentRule((request?: RequestCancellation) => this.searchRule(query, page, request), cancellation);
   }
 
+  private async loadUtifaCatalog(query: string, page: number, recent: boolean, cancellation?: RequestCancellation): Promise<SourceMangaPage> {
+    if (originOf(this.baseUrl()) !== UTIFA_ORIGIN || !Number.isSafeInteger(page) || page < 1) {
+      throw new Error('Utifa 官方目录地址或页码无效');
+    }
+    const spec = utifaLookup(query, page, recent);
+    const payload = await this.fetch(spec, UTIFA_ORIGIN, true, cancellation);
+    if (payload.url !== spec.url) throw new Error('Utifa 官方目录重定向无效');
+    return this.parseListing(payload, this.rules.ruleSearch, 'Utifa 官方目录', page, utifaHasMore(payload.json, page));
+  }
+
   private async searchRule(query: string, page: number, cancellation?: RequestCancellation): Promise<SourceMangaPage> {
+    if (this.rules.contentFormat === 'utifa-public') return this.loadUtifaCatalog(query, page, false, cancellation);
+    if (this.rules.contentFormat === 'doudoudoujin-public') {
+      if (originOf(this.baseUrl()) !== DOUDOU_ORIGIN) throw new Error('DouDouDoujin 官方来源无效');
+      return readDouDouCatalogue(query, page, this.sourceId, cancellation);
+    }
     if (this.mangaDex) return this.mangaDex.list(page, query.trim(), false, cancellation);
     if (this.namiComi) return this.namiComi.list(page, query.trim(), false, cancellation);
+    if (this.rules.contentFormat === 'cubari-public-link') {
+      const remoteId: string = cubariSeriesPath(query);
+      if (page !== 1 || !remoteId) return { items: [], hasNextPage: false };
+      const detail: SourceMangaDetails = await this.readDetails(remoteId, cancellation);
+      return { items: [detail], hasNextPage: false };
+    }
     if (this.isKomiic()) {
       if (page !== 1) return { items: [], hasNextPage: false };
       const payload = new RulePayload(KOMIIC_API, await searchKomiic(query.trim(), cancellation), KOMIIC_API);
@@ -233,6 +273,10 @@ export class LegadoSourceAdapter implements SourceAdapter {
   }
 
   private async exploreRule(categoryId: string, page: number, cancellation?: RequestCancellation): Promise<SourceMangaPage> {
+    if (this.rules.contentFormat === 'doudoudoujin-public') {
+      if (originOf(this.baseUrl()) !== DOUDOU_ORIGIN) throw new Error('DouDouDoujin 官方来源无效');
+      return readDouDouCatalogue(undefined, page, this.sourceId, cancellation);
+    }
     if (this.mangaDex) return this.mangaDex.list(page, '', categoryId === 'recent', cancellation);
     if (this.namiComi) return this.namiComi.list(page, '', categoryId === 'recent', cancellation);
     if (this.isKomiic()) {
@@ -246,6 +290,7 @@ export class LegadoSourceAdapter implements SourceAdapter {
     const matched: LegadoExploreCategory | undefined = categories.find((item: LegadoExploreCategory): boolean => item.id === categoryId);
     const category: LegadoExploreCategory = matched ?? categories[0];
     assertNoScript(category.template, 'exploreUrl');
+    if (this.rules.contentFormat === 'utifa-public') return this.loadUtifaCatalog('', page, category.template.endsWith('=updateTime'), cancellation);
     if (this.rules.contentFormat === 'lemoon-public' && category.template === LEMOON_LATEST) {
       if (page !== 1) return { items: [], hasNextPage: false };
       const latest = await this.fetch(new LegadoRequestSpec(LEMOON_LATEST, 'GET', {}, ''), 'https://lemoon.io', true, cancellation);
@@ -364,6 +409,8 @@ export class LegadoSourceAdapter implements SourceAdapter {
       const title: string = named.length > 0 ? named : this.fallbackTitle(item);
       const remoteId: string = this.readField(item, urlRule, variables);
       if (title.length === 0 || remoteId.length === 0) continue;
+      if ((this.rules.contentFormat === 'manhuawu-public' || this.rules.contentFormat === 'dingmanhua-public') &&
+        results.some((result: SourceMangaResult): boolean => result.remoteId === remoteId)) continue;
       const detailUrl = resolveUrl(payload.url, remoteId);
       if (!detailUrl) continue;
       const cover: string = this.readFirst(item, coverRule, variables, payload.url);
@@ -380,6 +427,10 @@ export class LegadoSourceAdapter implements SourceAdapter {
     }
     if (results.length === 0 && items.length > 0) {
       throw new Error(`规则源没有解析出结果，请检查 ${where} 规则是否使用了脚本或不受支持的选择器`);
+    }
+    if (this.rules.contentFormat === 'comicabc-public') {
+      const next = supportsPaging && results.length > 0 && payload.document.selectAll('.pager a .cc-i-next').length > 0;
+      return { items: await this.reuseStoredListingIds(results), hasNextPage: next };
     }
     return { items: await this.reuseStoredListingIds(results), hasNextPage: supportsPaging && results.length > 0 };
   }
@@ -449,6 +500,7 @@ export class LegadoSourceAdapter implements SourceAdapter {
   resolveDetailsUrl(remoteId: string): string {
     if (this.mangaDex) return this.mangaDex.webAddress(remoteId);
     if (this.namiComi) return namiComiWebAddress(remoteId);
+    if (this.rules.contentFormat === 'indianmanga-public') return INDIAN_ORIGIN + indianWebPath(remoteId);
     if (this.rules.contentFormat === 'globalcomix-public') return globalComixWebAddress(remoteId);
     if (this.rules.contentFormat === 'mangadot-public') return mangaDotWebAddress(remoteId);
     if (this.rules.contentFormat === 'historyofhyrule-public') return hyrulePublicationUrl(remoteId);
@@ -468,8 +520,14 @@ export class LegadoSourceAdapter implements SourceAdapter {
   }
 
   private async readDetails(remoteId: string, cancellation?: RequestCancellation): Promise<SourceMangaDetails> {
+    if (this.rules.contentFormat === 'doudoudoujin-public') {
+      if (originOf(this.baseUrl()) !== DOUDOU_ORIGIN) throw new Error('DouDouDoujin 官方来源无效');
+      return readDouDouDetails(remoteId, this.sourceId, cancellation);
+    }
     if (this.mangaDex) return this.mangaDex.details(remoteId, cancellation);
     if (this.namiComi) return this.namiComi.details(remoteId, cancellation);
+    if (this.rules.contentFormat === 'cubari-public-link') return readCubariDetails(remoteId, this.sourceId,
+      async (address: string): Promise<Object | undefined> => this.loadCubariPublic(address, cancellation));
     if (this.rules.contentFormat === 'historyofhyrule-public') {
       const payload = await this.loadOfficialPublication(hyrulePublicationUrl(remoteId), HYRULE_ORIGIN, cancellation);
       return readHyruleDetails(payload.document, remoteId, this.sourceId);
@@ -531,6 +589,7 @@ export class LegadoSourceAdapter implements SourceAdapter {
       ? evaluateJsonValue(payload.json, '$.slug')[0] ?? '' : '';
     let detailUrl = /^\d{1,24}-[a-z0-9-]+$/i.test(lemoonSlug) &&
       lemoonSlug.startsWith(lemoonComicId(remoteId) + '-') ? 'https://lemoon.io/series/' + lemoonSlug : payload.url;
+    if (this.rules.contentFormat === 'indianmanga-public') detailUrl = INDIAN_ORIGIN + indianWebPath(remoteId);
     if (this.rules.contentFormat === 'mangaball-public' && payload.json) {
       const slug = evaluateJsonValue(payload.json, '$.data.slug')[0] ?? '';
       if (/^[a-z0-9-]+$/.test(slug)) detailUrl = MANGABALL_ORIGIN + '/title-detail/' + slug + '-' + mangaBallTitleId(remoteId);
@@ -539,7 +598,7 @@ export class LegadoSourceAdapter implements SourceAdapter {
       remoteId,
       sourceId: this.sourceId,
       title: title.length > 0 ? title : this.rules.bookSourceName,
-      author,
+      author: this.rules.contentFormat === 'comicabc-public' ? author?.replace(/^作者[:：]\s*/, '') : author,
       description: intro || undefined,
       aliases,
       coverUri: cover.length > 0 ? this.imageUrl(cover, payload.url) : undefined,
@@ -554,9 +613,70 @@ export class LegadoSourceAdapter implements SourceAdapter {
   }
 
   private async readChapters(remoteId: string, cancellation?: RequestCancellation): Promise<SourceChapter[]> {
+    if (this.rules.contentFormat === 'utifa-public') {
+      const payload = await this.loadOfficialPublication(UTIFA_ORIGIN + remoteId, UTIFA_ORIGIN, cancellation);
+      return readUtifaChapters(remoteId, payload.json);
+    }
+    if (this.rules.contentFormat === 'doudoudoujin-public') {
+      if (originOf(this.baseUrl()) !== DOUDOU_ORIGIN) throw new Error('DouDouDoujin 官方来源无效');
+      return readDouDouChapters(remoteId, cancellation);
+    }
+    if (this.rules.contentFormat === 'relamanhua-public') {
+      const payload = await this.loadOfficialPublication(relaAddress(remoteId), RELA_ORIGIN, cancellation);
+      return readRelaChapters(payload.json, remoteId, async (address: string): Promise<Object | undefined> => {
+        const page = await this.loadOfficialPublication(address, RELA_ORIGIN, cancellation);
+        return page.json;
+      });
+    }
+    if (this.rules.contentFormat === 'comicabc-public') {
+      const payload = await this.load(remoteId, '目录', this.baseUrl(), cancellation);
+      if (originOf(this.baseUrl()) !== COMICABC_ORIGIN || payload.url !== resolveUrl(this.baseUrl(), remoteId)) {
+        throw new Error('無限動漫官方地址重定向無效');
+      }
+      return readComicAbcChapters(payload.document, payload.url);
+    }
+    if (this.rules.contentFormat === 'guoman8-public') {
+      const payload = await this.loadOfficialPublication(guomanAddress(remoteId), GUOMAN_ORIGIN, cancellation);
+      return readGuomanChapters(payload.document, remoteId);
+    }
+    if (this.rules.contentFormat === 'copymanga-public') {
+      if (originOf(this.baseUrl()) !== 'https://api.2026copy.com') throw new Error('拷贝漫画公开来源无效');
+      const client = new CopymangaPublicClient(this.sourceHeaders, cancellation);
+      return client.getChapters(remoteId);
+    }
     if (this.mangaDex) return this.mangaDex.chapters(remoteId, cancellation);
     if (this.namiComi) return this.namiComi.chapters(remoteId, cancellation);
     if (this.isKomiic()) return readKomiicChapters(remoteId, cancellation);
+    if (this.rules.contentFormat === 'twicomi-authors') {
+      const payload = await this.load(remoteId, '目录', this.baseUrl(), cancellation);
+      if (originOf(this.baseUrl()) !== 'https://api.twicomi.com' || payload.url !== resolveUrl(this.baseUrl(), remoteId)) throw new Error('Twicomi 官方来源无效');
+      return readTwicomiAuthorChapters(payload.body, payload.url, async (address: string): Promise<string> => {
+        const next: RulePayload = await this.load(address, 'Twicomi 作者目录分页', this.baseUrl(), cancellation);
+        if (next.url !== address) throw new Error('Twicomi 作者目录重定向无效');
+        return next.body;
+      });
+    }
+    if (this.rules.contentFormat === 'zaimanhua-public') {
+      const payload = await this.load(remoteId, '目录', this.baseUrl(), cancellation);
+      return readZaimanhuaChapters(payload, remoteId, this.baseUrl());
+    }
+    if (this.rules.contentFormat === 'cubari-public-link') return readCubariChapters(remoteId,
+      async (address: string): Promise<Object | undefined> => this.loadCubariPublic(address, cancellation));
+    if (this.rules.contentFormat === 'dingmanhua-public') {
+      if (originOf(this.baseUrl()) !== DING_ORIGIN) throw new Error('顶漫画来源无效');
+      const address = DING_ORIGIN + dingDirectoryPath(remoteId);
+      const spec = new LegadoRequestSpec(address, 'POST', {
+        'Content-Type': 'application/x-www-form-urlencoded', 'Referer': DING_ORIGIN + remoteId,
+        'X-Requested-With': 'XMLHttpRequest'
+      }, '');
+      const payload = await this.fetch(spec, DING_ORIGIN, true, cancellation);
+      return readDingChapters(payload.json, remoteId, payload.url);
+    }
+    if (this.rules.contentFormat === 'indianmanga-public') {
+      const address = INDIAN_ORIGIN + '/api' + indianWebPath(remoteId) + '/chapters?limit=500';
+      const payload = await this.loadOfficialPublication(address, INDIAN_ORIGIN, cancellation);
+      return readIndianChapters(payload.json, remoteId);
+    }
     if (this.rules.contentFormat === 'xcomic-public') {
       return readXComicChapters(remoteId, this.rules.bookSourceGroup ?? '',
         (address: string): Promise<string> => this.loadXComic(address, cancellation));
@@ -626,6 +746,11 @@ export class LegadoSourceAdapter implements SourceAdapter {
     let payload: RulePayload = toomicsWork
       ? await this.loadOfficialPublication(resolveUrl(this.baseUrl(), remoteId), TOOMICS_ORIGIN, cancellation)
       : await this.loadDirectory(this.rebaseFormerDocument(remoteId), cancellation);
+    if (originOf(this.baseUrl()) === RENTA_ORIGIN && isRentaSampleTemplate(urlRule)) {
+      const path = remoteId.startsWith(RENTA_ORIGIN + '/') ? remoteId.substring(RENTA_ORIGIN.length) : remoteId;
+      if (payload.url !== RENTA_ORIGIN + path) throw new Error('亂搭试阅目录与作品地址不符');
+      return readRentaSamples(payload.document, path);
+    }
     const firstPageUrl: string = payload.url;
     const maxTocPages: number = originOf(firstPageUrl) === 'https://www.webtoons.com'
       ? MAX_WEBTOON_TOC_DOCUMENTS : MAX_PAGINATION_DOCUMENTS;
@@ -793,9 +918,144 @@ export class LegadoSourceAdapter implements SourceAdapter {
   }
 
   private async readPages(remoteId: string, chapterRemoteId: string, cancellation?: RequestCancellation): Promise<PageDescriptor[]> {
+    if (this.rules.contentFormat === 'mangabz-public') {
+      if (originOf(this.baseUrl()) !== MANGABZ_ORIGIN) throw new Error('Mangabz 官方来源无效');
+      const payload = await this.load(chapterRemoteId, 'Mangabz 正文', MANGABZ_ORIGIN, cancellation);
+      return readMangabzPages(remoteId, chapterRemoteId, payload.body, payload.url);
+    }
+    if (this.rules.contentFormat === 'utifa-public') {
+      if (originOf(this.baseUrl()) !== UTIFA_ORIGIN || !/^\/api\/manga\/common\/getChapterList\?chapterId=[1-9]\d{0,14}$/.test(chapterRemoteId)) {
+        throw new Error('Utifa 官方章节无效');
+      }
+      const payload = await this.load(chapterRemoteId, 'Utifa 正文', UTIFA_ORIGIN, cancellation);
+      if (payload.url !== UTIFA_ORIGIN + chapterRemoteId) throw new Error('Utifa 官方章节重定向无效');
+      return readUtifaPages(remoteId, chapterRemoteId, payload.json);
+    }
+    if (this.rules.contentFormat === 'doudoudoujin-public') {
+      if (originOf(this.baseUrl()) !== DOUDOU_ORIGIN) throw new Error('DouDouDoujin 官方来源无效');
+      return readDouDouPages(remoteId, chapterRemoteId, cancellation);
+    }
+    if (this.rules.contentFormat === 'relamanhua-public') {
+      const payload = await this.loadOfficialPublication(relaAddress(remoteId, chapterRemoteId), RELA_ORIGIN, cancellation);
+      return readRelaPages(payload.json, remoteId, payload.url).map((url: string, index: number): PageDescriptor =>
+        ({ index, url, headers: this.imageHeaders(url, payload.url) }));
+    }
+    if (this.rules.contentFormat === 'comicabc-public') {
+      const chapters = await this.getChapters(remoteId, cancellation);
+      if (!chapters.some((entry: SourceChapter): boolean => entry.remoteId === chapterRemoteId)) {
+        throw new Error('無限動漫章節未開放給該作品的訪客');
+      }
+      const headers: Record<string, string> = { 'Referer': COMICABC_ORIGIN + '/' };
+      const spec = new LegadoRequestSpec(chapterRemoteId, 'GET', headers, '');
+      const reply = await this.fetch(spec, COMICABC_READER, false, cancellation);
+      if (reply.url !== chapterRemoteId) throw new Error('無限動漫公開閱讀地址重定向無效');
+      return readComicAbcPages(reply.body, reply.url).map((url: string, index: number): PageDescriptor => ({
+        index, url, headers: this.imageHeaders(url, COMICABC_READER + '/')
+      }));
+    }
+    if (this.rules.contentFormat === 'guoman8-public') {
+      const payload = await this.loadOfficialPublication(guomanAddress(remoteId, chapterRemoteId), GUOMAN_ORIGIN, cancellation);
+      return readGuomanPages(payload.body, remoteId, chapterRemoteId).map((url: string, index: number): PageDescriptor =>
+        ({ index, url, headers: this.imageHeaders(url, payload.url) }));
+    }
+    if (this.rules.contentFormat === 'copymanga-public') {
+      if (originOf(this.baseUrl()) !== 'https://api.2026copy.com') throw new Error('拷贝漫画公开来源无效');
+      const client = new CopymangaPublicClient(this.sourceHeaders, cancellation);
+      return client.getPages(remoteId, chapterRemoteId);
+    }
     if (this.mangaDex) return this.mangaDex.pages(remoteId, chapterRemoteId, cancellation);
     if (this.namiComi) return this.namiComi.pages(remoteId, chapterRemoteId, cancellation);
     if (this.isKomiic()) return readKomiicPages(remoteId, chapterRemoteId, cancellation);
+    if (this.rules.contentFormat === 'dm5-public') {
+      if (originOf(this.baseUrl()) !== DM5_ORIGIN || !/^\/m[1-9]\d{0,8}\/$/.test(chapterRemoteId)) {
+        throw new Error('动漫屋官方章节无效');
+      }
+      const documents: RulePayload[] = await Promise.all([this.load(remoteId, '动漫屋详情', this.baseUrl(), cancellation), this.load(chapterRemoteId, '动漫屋正文', this.baseUrl(), cancellation)]);
+      const work = documents[0];
+      if (work.url !== DM5_ORIGIN + remoteId) throw new Error('动漫屋作品地址已变更');
+      const reader = documents[1];
+      if (reader.url !== DM5_ORIGIN + chapterRemoteId) throw new Error('动漫屋官方章节重定向无效');
+      return readDm5Pages(remoteId, chapterRemoteId, work.body, reader.document, reader.body)
+        .map((url: string, index: number): PageDescriptor => {
+          const headers = this.imageHeaders(url, reader.url);
+          headers['Referer'] = reader.url;
+          return { index, url, headers };
+        });
+    }
+    if (this.rules.contentFormat === 'manhuawu-public') {
+      if (originOf(this.baseUrl()) !== MANHUAWU_ORIGIN) throw new Error('漫画屋官方来源无效');
+      const payload: RulePayload = await this.load(chapterRemoteId, '漫画屋正文', this.baseUrl(), cancellation);
+      return readManhuawuPages(payload.body, remoteId, chapterRemoteId, payload.url).map((url: string, index: number): PageDescriptor =>
+        ({ index, url, headers: this.imageHeaders(url, payload.url) }));
+    }
+    if (this.rules.contentFormat === 'manben-public') {
+      if (originOf(this.baseUrl()) !== MANBEN_ORIGIN) throw new Error('漫本官方来源无效');
+      const url: string = resolveUrl(MANBEN_ORIGIN, chapterRemoteId);
+      if (originOf(url) !== MANBEN_ORIGIN) throw new Error('漫本章节地址无效');
+      const requestHeaders: Record<string, string> = this.requestHeaders(url);
+      requestHeaders['Cookie'] = 'showtype=2';
+      const payload: RulePayload = await this.fetch(new LegadoRequestSpec(url, 'GET', requestHeaders, ''), MANBEN_ORIGIN, false, cancellation);
+      return readManbenPages(payload.body, remoteId, chapterRemoteId, payload.url).map((url: string, index: number): PageDescriptor => {
+        const headers: Record<string, string> = this.imageHeaders(url, payload.url);
+        headers['Referer'] = payload.url;
+        return { index, url, headers };
+      });
+    }
+    if (this.rules.contentFormat === 'mh160-public') {
+      if (originOf(this.baseUrl()) !== MH160_ORIGIN) throw new Error('漫画160 官方来源无效');
+      const payload: RulePayload = await this.load(chapterRemoteId, '漫画160 正文', this.baseUrl(), cancellation);
+      return readMh160Pages(payload.body, remoteId, chapterRemoteId, payload.url).map((url: string, index: number): PageDescriptor =>
+        ({ index, url, headers: this.imageHeaders(url, payload.url) }));
+    }
+    if (this.rules.contentFormat === 'twicomi-authors') {
+      if (originOf(this.baseUrl()) !== 'https://api.twicomi.com') throw new Error('Twicomi 官方来源无效');
+      const payload = await this.load(chapterRemoteId, 'Twicomi 公开作品', this.baseUrl(), cancellation);
+      return readTwicomiAuthorPages(payload.body, remoteId, chapterRemoteId, payload.url)
+        .map((url: string, index: number): PageDescriptor => ({ index, url, headers: this.imageHeaders(url, payload.url) }));
+    }
+    if (this.rules.contentFormat === 'zaimanhua-public') {
+      if (!ZAIMANHUA_DETAIL.test(remoteId) || ZAIMANHUA_DETAIL.exec(remoteId)?.[1] !== ZAIMANHUA_CHAPTER.exec(chapterRemoteId)?.[1]) throw new Error('再漫画章节地址无效');
+      const payload = await this.load(chapterRemoteId, '再漫画正文', this.baseUrl(), cancellation);
+      return readZaimanhuaPages(payload, remoteId, chapterRemoteId, this.baseUrl())
+        .map((url: string, index: number): PageDescriptor => ({ index, url, headers: this.imageHeaders(url, payload.url) }));
+    }
+    if (this.rules.contentFormat === 'cubari-public-link') {
+      const urls: string[] = await readCubariPages(remoteId, chapterRemoteId,
+        async (address: string): Promise<Object | undefined> => this.loadCubariPublic(address, cancellation));
+      return urls.map((url: string, index: number): PageDescriptor => ({
+        index, url, headers: this.imageHeaders(url, 'https://cubari.moe/')
+      }));
+    }
+    if (this.rules.contentFormat === 'projectsuki-public') {
+      const page = await this.loadOfficialPublication(SUKI_ORIGIN + chapterRemoteId, SUKI_ORIGIN, cancellation);
+      const body = sukiRequest(remoteId, chapterRemoteId, page.document);
+      const spec = new LegadoRequestSpec(SUKI_ORIGIN + '/callpage', 'POST', {
+        'Content-Type': 'application/json', 'Referer': page.url, 'X-Requested-With': 'XMLHttpRequest'
+      }, body);
+      const payload = await this.fetch(spec, SUKI_ORIGIN, true, cancellation);
+      if (payload.url !== spec.url) throw new Error('Project Suki 章节数据地址已更改');
+      return readSukiPages(payload.json, chapterRemoteId).map((url: string, index: number): PageDescriptor =>
+        ({ index, url, headers: this.imageHeaders(url, page.url) }));
+    }
+    if (this.rules.contentFormat === 'mangadraft-public') {
+      if (originOf(this.baseUrl()) !== DRAFT_ORIGIN) throw new Error('MangaDraft 来源无效');
+      const page = await this.load(chapterRemoteId, 'MangaDraft 章节', DRAFT_ORIGIN, cancellation);
+      const first = draftFirstPage(remoteId, chapterRemoteId, page.url);
+      const address = DRAFT_ORIGIN + '/api/reader/listPages?first_page=' + first + '&grouped_by_category=true';
+      const payload = await this.loadOfficialPublication(address, DRAFT_ORIGIN, cancellation);
+      return readDraftPages(payload.json, chapterRemoteId, first).map((url: string, index: number): PageDescriptor =>
+        ({ index, url, headers: this.imageHeaders(url, page.url) }));
+    }
+    if (this.rules.contentFormat === 'dingmanhua-public' || this.rules.contentFormat === 'indianmanga-public') {
+      const ding = this.rules.contentFormat === 'dingmanhua-public';
+      const origin = ding ? DING_ORIGIN : INDIAN_ORIGIN;
+      const payload = await this.loadOfficialPublication(origin + chapterRemoteId, origin, cancellation);
+      const urls = ding ? readDingPages(payload.document, remoteId, chapterRemoteId, payload.url) :
+        readIndianPages(payload.document, remoteId, chapterRemoteId, payload.url);
+      return urls.map((url: string, index: number): PageDescriptor => ({
+        index, url, headers: this.imageHeaders(url, payload.url)
+      }));
+    }
     if (this.rules.contentFormat === 'xcomic-public') {
       const urls = await readXComicPages(remoteId, chapterRemoteId, this.rules.bookSourceGroup ?? '',
         (address: string): Promise<string> => this.loadXComic(address, cancellation));
@@ -914,7 +1174,10 @@ export class LegadoSourceAdapter implements SourceAdapter {
       DB_NEW_HOPE_CHAPTER.test(payload.url) && contentRule === '@css:img.manga-page@src' &&
       nextRule === '@css:div.image-wrapper > a[href^="?page="]@href') {
       const options = payload.document.selectAll('.nav select option');
-      if (options.length > 0) return this.readDbNewHopePages(payload, options, cancellation);
+      if (options.length > 0) {
+        return dbNewHopePages(payload.url, payload.document, options).map((url: string, index: number): PageDescriptor =>
+          ({ index, url, headers: index === 0 ? this.imageHeaders(url, payload.url) : undefined }));
+      }
     }
     const pages: PageDescriptor[] = [];
     const pageUrls: Set<string> = new Set<string>([payload.requestedUrl, payload.url]);
@@ -935,37 +1198,6 @@ export class LegadoSourceAdapter implements SourceAdapter {
       const next: RulePayload | undefined = await this.loadNextDocument(payload, nextRule, variables, pageUrls, page, '正文', MAX_PAGINATION_DOCUMENTS, cancellation);
       if (!next) break;
       payload = next;
-    }
-    return pages;
-  }
-
-  private async readDbNewHopePages(first: RulePayload, options: HtmlNode[],
-    cancellation?: RequestCancellation): Promise<PageDescriptor[]> {
-    if (options.length > MAX_DB_NEW_HOPE_PAGES) throw new Error('DB New Hope 章节超过 80 页');
-    for (let index = 0; index < options.length; index++) {
-      if (options[index].attr('value') !== `?page=${index + 1}`) throw new Error('DB New Hope 页码不连续');
-    }
-    const directory = first.url.substring(0, first.url.lastIndexOf('/') + 1);
-    const readPage = (payload: RulePayload, index: number): PageDescriptor => {
-      const selected = payload.document.selectAll('.nav select option[selected]');
-      const images = payload.document.selectAll('.image-wrapper img.manga-page');
-      const raw = images[0]?.attr('src');
-      const url = raw ? resolveUrl(payload.url, raw) : '';
-      if (selected.length !== 1 || selected[0].attr('value') !== `?page=${index + 1}` ||
-        images.length !== 1 || !url.startsWith(directory)) throw new Error(`DB New Hope 第 ${index + 1} 页内容无效`);
-      return { index, url, headers: this.imageHeaders(url, payload.url) };
-    };
-    const pages: PageDescriptor[] = [readPage(first, 0)];
-    const batchSize = 3;
-    for (let offset = 1; offset < options.length; offset += batchSize) {
-      cancellation?.throwIfCancelled();
-      const batch = options.slice(offset, offset + batchSize).map((_, index: number): Promise<PageDescriptor> => {
-        const pageIndex = offset + index;
-        const address = `${first.url}?page=${pageIndex + 1}`;
-        return this.loadOfficialPublication(address, DB_NEW_HOPE_ORIGIN, cancellation)
-          .then((payload: RulePayload): PageDescriptor => readPage(payload, pageIndex));
-      });
-      pages.push(...await Promise.all(batch));
     }
     return pages;
   }
@@ -1011,6 +1243,7 @@ export class LegadoSourceAdapter implements SourceAdapter {
 
   private baseUrl(): string {
     const url: string = this.rules.bookSourceUrl.trim();
+    if (this.rules.contentFormat === 'mangaball-public' && url === 'https://mangaball.com') return MANGABALL_ORIGIN;
     if (url.length === 0) throw new Error('规则源缺少 bookSourceUrl');
     return url;
   }
@@ -1025,6 +1258,13 @@ export class LegadoSourceAdapter implements SourceAdapter {
     cancellation?: RequestCancellation): Promise<RulePayload> {
     const url: string = this.documentUrl(remoteId, stage, baseUrl);
     return this.fetch(new LegadoRequestSpec(url, 'GET', this.requestHeaders(url), ''), undefined, stage === '目录', cancellation);
+  }
+
+  private async loadCubariPublic(address: string, cancellation?: RequestCancellation): Promise<Object | undefined> {
+    if (originOf(this.baseUrl()) !== CUBARI_ORIGIN) throw new Error('Cubari 公开来源无效');
+    const payload: RulePayload = await this.load(address, 'Cubari 公开数据', this.baseUrl(), cancellation);
+    if (payload.url !== address) throw new Error('Cubari 官方地址重定向无效');
+    return payload.json;
   }
 
   private async loadKuaikanPublicPage(address: string, cancellation?: RequestCancellation): Promise<RulePayload> {
@@ -1170,6 +1410,18 @@ export class LegadoSourceAdapter implements SourceAdapter {
   private readField(item: RuleItem, rule: string, variables: Map<string, string>, imageBaseUrl?: string): string {
     if (rule.trim().length === 0) return '';
     assertNoScript(rule, '规则');
+    if (rule === '@dm5-public-work-url') {
+      if (this.rules.contentFormat !== 'dm5-public' || originOf(this.baseUrl()) !== DM5_ORIGIN || !item.node) {
+        throw new Error('动漫屋官方目录来源无效');
+      }
+      return readDm5WorkLink(item.node);
+    }
+    if (rule === '@buding-public-cover') {
+      if (originOf(this.baseUrl()) !== 'https://hxy4.com' || !item.node) throw new Error('布丁漫画官方封面来源无效');
+      const style: string = evaluateText([item.node], 'p.mh-cover@style', variables);
+      return (/^background-image:\s*url\((https:\/\/[^\s"'<>()[\]]+)\)\s*;?$/.exec(style)?.[1] ?? '')
+        .replace(/&amp;/g, '&');
+    }
     if (rule.trim().startsWith('@tmpl:')) {
       const template: string = rule.trim().substring(6);
       let matchedAny: boolean = false;
@@ -1354,6 +1606,65 @@ function hasAnyRule(rules: Record<string, string> | undefined): boolean {
   return false;
 }
 
+const ZAIMANHUA_ORIGIN: string = 'https://v4api.zaimanhua.com';
+const ZAIMANHUA_DETAIL: RegExp = /^\/app\/v1\/comic\/detail\/([1-9]\d*)\?_v=2\.2\.5$/;
+const ZAIMANHUA_CHAPTER: RegExp = /^\/app\/v1\/comic\/chapter\/([1-9]\d*)\/([1-9]\d*)\?_v=2\.2\.5$/;
+
+function readZaimanhuaChapters(payload: RulePayload, remoteId: string, baseUrl: string): SourceChapter[] {
+  const detail: RegExpExecArray | null = ZAIMANHUA_DETAIL.exec(remoteId);
+  const json: Object | undefined = payload.json;
+  if (!detail || !json || originOf(baseUrl) !== ZAIMANHUA_ORIGIN ||
+    payload.url !== ZAIMANHUA_ORIGIN + remoteId || selectJsonValues(json, '$.errno')[0] !== 0 ||
+    selectJsonValues(json, '$.data.data.id')[0] !== Number(detail[1])) {
+    throw new Error('再漫画官方目录响应无效');
+  }
+  const chapters: SourceChapter[] = [];
+  const seen: Set<number> = new Set<number>();
+  for (const group of selectJsonValues(json, '$.data.data.chapters[*]')) {
+    const groupName: string = evaluateJsonValue(group, '$.title')[0] ?? '';
+    const items: Object[] = selectJsonValues(group, '$.data[*]');
+    if (seen.size + items.length > 10000) throw new Error('再漫画章节数超出上限');
+    for (let index: number = 0; index < items.length; index++) {
+      const item: Object = items[index];
+      const id: Object = selectJsonValues(item, '$.chapter_id')[0];
+      if (typeof id !== 'number' || !Number.isSafeInteger(id) || id < 1 || seen.has(id)) continue;
+      seen.add(id);
+      const title: string = evaluateJsonValue(item, '$.chapter_title')[0] ?? String(id);
+      if (selectJsonValues(item, '$.canRead')[0] !== true || selectJsonValues(item, '$.is_fee')[0] !== false) continue;
+      const updated: number = Number(evaluateJsonValue(item, '$.updatetime')[0]);
+      chapters.push({
+        remoteId: '/app/v1/comic/chapter/' + detail[1] + '/' + id + '?_v=2.2.5',
+        name: title,
+        chapterNumber: chapterNumberOf(title, items.length - index),
+        scanlator: groupName,
+        url: 'https://m.zaimanhua.com/pages/comic/page?comic_id=' + detail[1] + '&chapter_id=' + id,
+        dateUploaded: Number.isFinite(updated) && updated > 0 ? updated * 1000 : undefined
+      });
+    }
+  }
+  if (chapters.length === 0) throw new Error('再漫画没有返回游客可见章节目录');
+  return chapters;
+}
+
+function readZaimanhuaPages(payload: RulePayload, remoteId: string, chapterRemoteId: string, baseUrl: string): string[] {
+  const detail: RegExpExecArray | null = ZAIMANHUA_DETAIL.exec(remoteId);
+  const chapter: RegExpExecArray | null = ZAIMANHUA_CHAPTER.exec(chapterRemoteId);
+  const json: Object | undefined = payload.json;
+  if (!detail || !chapter || detail[1] !== chapter[1] || !json || originOf(baseUrl) !== ZAIMANHUA_ORIGIN ||
+    payload.url !== ZAIMANHUA_ORIGIN + chapterRemoteId || selectJsonValues(json, '$.errno')[0] !== 0 ||
+    selectJsonValues(json, '$.data.data.comic_id')[0] !== Number(chapter[1]) ||
+    selectJsonValues(json, '$.data.data.chapter_id')[0] !== Number(chapter[2])) {
+    throw new Error('再漫画官方页图响应无效');
+  }
+  if (selectJsonValues(json, '$.data.data.canRead')[0] !== true) throw new Error('再漫画本章需授权');
+  const pages: string[] = evaluateJsonValue(json, '$.data.data.page_url_hd[*]');
+  if (pages.length === 0 || pages.length > 2000 || pages.length !== selectJsonValues(json, '$.data.data.picnum')[0] ||
+    pages.some((url: string): boolean => !url.startsWith('https://images.zaimanhua.com/'))) {
+    throw new Error('再漫画页图数量或来源无效');
+  }
+  return pages;
+}
+
 class RulePayload {
   readonly url: string;
   readonly requestedUrl: string;
@@ -1445,6 +1756,13 @@ function extractImageUrls(payload: RulePayload, rule: string, variables: Map<str
   };
   const jsonRule: boolean = isJsonRule(rule);
   const paths: string[] = jsonRule ? jsonPathsOf(rule) : [rule];
+  if (payload.json && /^https:\/\/api\.zealplane\.com\/api\/projects\/id\/[a-f0-9]{24}$/.test(payload.url) &&
+    paths.join('|') === '$.project.allImages[*]|$.project.comicPages[*]|$.project.thumbnailImages[*]') {
+    const all = evaluateJsonValue(payload.json, paths[0]);
+    const images = all.length ? all : evaluateJsonValue(payload.json, paths[2]).concat(evaluateJsonValue(payload.json, paths[1]));
+    for (const image of images) push(image);
+    return Array.from(urls);
+  }
   for (const path of paths) {
     const rawTexts: string[] = jsonRule
       ? (payload.json !== undefined ? evaluateJsonValue(payload.json, path, paths.length > 1) : [])

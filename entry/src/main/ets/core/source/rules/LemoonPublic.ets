@@ -126,6 +126,7 @@ export async function readLemoonPages(remoteId: string, chapterId: string,
   if (!episode || !isPublic(episode)) throw new Error('Lemoon 此章节未开放游客阅读');
   const urls: string[] = [];
   let expectedTotal: number = -1;
+  let lastPosition: number = 0;
   for (let page: number = 1; page <= MAX_CONTENT_PAGES; page++) {
     const address: string = LEMOON_ORIGIN + '/api/episode/' + match[2] +
       '/content?order=position-asc&pageSize=' + CONTENT_PAGE_SIZE + '&pageNumber=' + page;
@@ -136,10 +137,12 @@ export async function readLemoonPages(remoteId: string, chapterId: string,
     if (content.total !== expectedTotal) throw new Error('Lemoon 正文页数已变化，请重新打开章节');
     for (const item of content.items) {
       const media: LemoonImage | undefined = item?.media;
-      if (item?.position !== urls.length + 1 || media?.category !== 'episode-content' ||
+      const position: number = item?.position ?? 0;
+      if (!Number.isSafeInteger(position) || position <= lastPosition || media?.category !== 'episode-content' ||
         !/^[A-Za-z0-9_-]+\.(?:jpe?g|png|webp|gif|avif)$/i.test(media.name ?? '')) {
         throw new Error('Lemoon 正文图片来源或页序无效');
       }
+      lastPosition = position;
       urls.push(MEDIA + media.name);
     }
     if (page >= last) break;

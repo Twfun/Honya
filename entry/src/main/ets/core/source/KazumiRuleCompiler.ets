@@ -99,7 +99,25 @@ export function ruleFormatIssue(origin: string, contentFormat?: string, imageFor
     (contentFormat === 'mangadot-public' && origin === 'https://mangadot.net') ||
     (contentFormat === 'komiic-public' && origin === 'https://komiic.com') ||
     (contentFormat === 'historyofhyrule-public' && origin === 'https://historyofhyrule.com') ||
-    (contentFormat === 'mangaball-public' && origin === 'https://mangaball.com') ||
+    (contentFormat === 'mangaball-public' && (origin === 'https://mangaball.com' || origin === 'https://mangaball.net')) ||
+    (contentFormat === 'twicomi-authors' && origin === 'https://api.twicomi.com') ||
+    (contentFormat === 'mh160-public' && origin === 'https://m.mh160mh.com') ||
+    (contentFormat === 'manhuawu-public' && origin === 'https://www.mhua5.com') ||
+    (contentFormat === 'manben-public' && origin === 'https://www.manben.com') ||
+    (contentFormat === 'dm5-public' && origin === 'https://m.dm5.com') ||
+    (contentFormat === 'zaimanhua-public' && origin === 'https://v4api.zaimanhua.com') ||
+    (contentFormat === 'cubari-public-link' && origin === 'https://cubari.moe') ||
+    (contentFormat === 'dingmanhua-public' && origin === 'https://www.dingmanhua.com') ||
+    (contentFormat === 'indianmanga-public' && origin === 'https://indianmanga.com') ||
+    (contentFormat === 'projectsuki-public' && origin === 'https://projectsuki.com') ||
+    (contentFormat === 'mangadraft-public' && origin === 'https://www.mangadraft.com') ||
+    (contentFormat === 'copymanga-public' && origin === 'https://api.2026copy.com') ||
+    (contentFormat === 'comicabc-public' && origin === 'https://www.8comic.com') ||
+    (contentFormat === 'guoman8-public' && origin === 'https://www.guoman8.cc') ||
+    (contentFormat === 'relamanhua-public' && origin === 'https://api.manga2026.xyz') ||
+    (contentFormat === 'doudoudoujin-public' && origin === 'https://doudoudoujin.com') ||
+    (contentFormat === 'utifa-public' && origin === 'https://bx.yaimer.com') ||
+    (contentFormat === 'mangabz-public' && origin === 'https://yymanhua.com') ||
     (contentFormat === 'xcomic-public' && origin === 'https://xcomic.me');
   if (contentFormat !== undefined && !supportedContent) return `不支持的 contentFormat：${contentFormat}`;
   return undefined;

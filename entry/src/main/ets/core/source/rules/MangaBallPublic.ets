@@ -1,6 +1,6 @@
 import { SourceChapter } from '../SourceAdapterContracts';
 
-export const MANGABALL_ORIGIN: string = 'https://mangaball.com';
+export const MANGABALL_ORIGIN: string = 'https://mangaball.net';
 export const MANGABALL_DIRECTORY = '/api/v1/chapter/chapter-listing-by-title-id';
 export const MANGABALL_LISTING = '/api/v1/title/search-advanced';
 const TITLE: RegExp = /^\/api\/v1\/title\/detail\/([a-f0-9]{24})$/;
@@ -40,14 +40,14 @@ interface MangaBallReader {
 }
 
 export function mangaBallTitleId(remoteId: string): string {
-  const path = remoteId.startsWith(MANGABALL_ORIGIN + '/') ? remoteId.substring(MANGABALL_ORIGIN.length) : remoteId;
+  const path = remoteId.replace(/^https:\/\/mangaball\.(?:com|net)\//, '/');
   const id = TITLE.exec(path)?.[1];
   if (!id) throw new Error('Manga Ball 官方作品地址無效');
   return id;
 }
 
 export function mangaBallChapterAddress(remoteId: string): string {
-  const path = remoteId.startsWith(MANGABALL_ORIGIN + '/') ? remoteId.substring(MANGABALL_ORIGIN.length) : remoteId;
+  const path = remoteId.replace(/^https:\/\/mangaball\.(?:com|net)\//, '/');
   if (!CHAPTER.test(path)) throw new Error('Manga Ball 官方章節地址無效');
   return MANGABALL_ORIGIN + path;
 }

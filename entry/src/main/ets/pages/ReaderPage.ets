@@ -49,7 +49,10 @@ import { decodeChapterPrefs } from '../core/library/ChapterFlags';
 import { refreshChapterPages, samePageRequest, storeCurrentChapterPages, withChapterPageRefresh } from '../core/reader/ChapterPageStore';
 import type { OnlineImageScope } from '../core/reader/ImageSourceResolver';
 import { isMangaDexPage } from '../core/source/rules/MangaDexPublic';
+import { MANGABZ_PAGE } from '../core/source/rules/MangabzPublic';
+import { UTIFA_PAGE } from '../core/source/rules/UtifaPublic';
 import { DBM_CN_PAGE } from '../core/source/rules/DbMultiverseCnPublic';
+import { DB_NEW_HOPE_PAGE } from '../core/source/rules/DbNewHopePublic';
 import { TERRA_HISTORICUS_PAGE } from '../core/source/rules/TerraHistoricusPublic';
 import { MANGADOT_ORIGIN } from '../core/source/rules/MangaDotPublic';
 import { sourceRuntime } from '../core/source/SourceRuntime';
@@ -1224,7 +1227,8 @@ export struct ReaderPage {
         const chapter = this.chapterList.find((entry: ChapterSummary): boolean => entry.id === target);
         const address = items[location.pageIndex]?.url ?? '';
         const remote = /^https?:\/\//i.test(address) || isMangaDexPage(address) ||
-          address.startsWith(DBM_CN_PAGE) || address.startsWith(TERRA_HISTORICUS_PAGE);
+          address.startsWith(UTIFA_PAGE) || address.startsWith(MANGABZ_PAGE) ||
+          address.startsWith(DB_NEW_HOPE_PAGE) || address.startsWith(DBM_CN_PAGE) || address.startsWith(TERRA_HISTORICUS_PAGE);
         if (!retrying || !wanted() || !chapter || !remote) {
           throw new Error(error instanceof Error ? error.message : String(error));
         }
